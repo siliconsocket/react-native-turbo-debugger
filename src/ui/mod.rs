@@ -1,6 +1,8 @@
 mod code;
+mod industrial;
 mod logs;
 mod network;
+mod settings;
 mod store;
 mod theme;
 
@@ -16,8 +18,66 @@ use gpui_component::{
     Theme, ThemeMode,
     input::{Input, InputEvent, InputState},
 };
-use std::{collections::HashSet, time::Duration};
+use industrial::{IView, Panel};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, path::PathBuf, time::Duration};
 use theme::*;
+
+/// The two interfaces offered in Settings. Both read the same capture model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Layout {
+    Tidepool,
+    Industrial,
+}
+impl Layout {
+    const OPTIONS: [(Layout, &'static str, &'static str); 2] = [
+        (
+            Layout::Tidepool,
+            "Tidepool",
+            "Plugin rail with Network, Logs and Store, light and dark themes and a command palette.",
+        ),
+        (
+            Layout::Industrial,
+            "Industrial",
+            "Session Console and State Investigation instruments with a time ruler, from the original handoff.",
+        ),
+    ];
+}
+
+/// Preferences saved between launches.
+#[derive(Default, Serialize, Deserialize)]
+struct Prefs {
+    layout: Option<Layout>,
+    dark: Option<bool>,
+}
+impl Prefs {
+    fn path() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library/Application Support/react-native-turbo-debugger/settings.json"),
+        )
+    }
+    fn load() -> Self {
+        Self::path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self) {
+        let Some(path) = Self::path() else { return };
+        let result = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| {
+                std::fs::write(&path, serde_json::to_vec_pretty(self).unwrap_or_default())
+            });
+        if let Err(error) = result {
+            eprintln!("Could not save settings to {}: {error}", path.display());
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -28,6 +88,7 @@ enum View {
     Storage,
     Performance,
     Crashes,
+    Settings,
 }
 
 /// Plugin rail entries: view, label, icon and group.
@@ -52,6 +113,7 @@ enum Command {
     Open(View),
     TogglePause,
     Stop,
+    SwitchLayout,
     FailedRequests,
     ErrorLogs,
     ToggleTheme,
@@ -72,8 +134,16 @@ pub struct Debugger {
     live: bool,
     bridge_error: bool,
     view: View,
+    layout: Layout,
     dark: Option<bool>,
-    applied: Option<bool>,
+    applied: Option<(Layout, bool)>,
+    maximized: Option<Panel>,
+    industrial_view: IView,
+    tab: usize,
+    native: bool,
+    drawer: bool,
+    filters: [Entity<InputState>; 2],
+    levels: [usize; 2],
     net_query: Entity<InputState>,
     net_method: usize,
     net_status: usize,
@@ -144,6 +214,8 @@ impl Debugger {
         let net_query = input("Filter by URL…");
         let log_query = input("Search messages or subsystem…");
         let palette_query = input("Go to a plugin or run an action…");
+        let filters = [input("Filter text…"), input("Filter text…")];
+        let prefs = Prefs::load();
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         let focus = cx.focus_handle();
@@ -152,6 +224,7 @@ impl Debugger {
             Ok("state" | "store") => View::Store,
             Ok("logs") => View::Logs,
             Ok("layout") => View::Layout,
+            Ok("settings") => View::Settings,
             _ => View::Network,
         };
         Self {
@@ -160,12 +233,28 @@ impl Debugger {
             live,
             bridge_error,
             view,
+            layout: match std::env::var("RNTD_LAYOUT").as_deref() {
+                Ok("industrial") => Layout::Industrial,
+                Ok("tidepool") => Layout::Tidepool,
+                _ => prefs.layout.unwrap_or(Layout::Industrial),
+            },
             dark: match std::env::var("RNTD_THEME").as_deref() {
                 Ok("light") => Some(false),
                 Ok("dark") => Some(true),
-                _ => None,
+                _ => prefs.dark,
             },
             applied: None,
+            maximized: None,
+            industrial_view: match std::env::var("RNTD_VIEW").as_deref() {
+                Ok("state" | "store") => IView::State,
+                Ok("settings") => IView::Settings,
+                _ => IView::Console,
+            },
+            tab: 0,
+            native: false,
+            drawer: false,
+            filters,
+            levels: [0; 2],
             net_query,
             net_method: 0,
             net_status: 0,
@@ -184,8 +273,25 @@ impl Debugger {
         }
     }
 
+    fn save_prefs(&self) {
+        Prefs {
+            layout: Some(self.layout),
+            dark: self.dark,
+        }
+        .save();
+    }
+
+    fn set_layout(&mut self, layout: Layout) {
+        self.layout = layout;
+        self.menu = None;
+        self.palette = None;
+        self.maximized = None;
+        self.save_prefs();
+    }
+
     fn set_theme(&mut self, dark: Option<bool>) {
         self.dark = dark;
+        self.save_prefs();
     }
 
     fn sync_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -194,10 +300,15 @@ impl Debugger {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ));
         set_dark(dark);
-        if self.applied == Some(dark) {
+        if self.applied == Some((self.layout, dark)) {
             return;
         }
-        self.applied = Some(dark);
+        self.applied = Some((self.layout, dark));
+        if self.layout == Layout::Industrial {
+            Theme::change(ThemeMode::Dark, None, cx);
+            Theme::global_mut(cx).highlight_theme = industrial::code::syntax_theme();
+            return;
+        }
         Theme::change(
             if dark {
                 ThemeMode::Dark
@@ -288,6 +399,18 @@ impl Debugger {
             ));
         }
         commands.push((
+            Command::Open(View::Settings),
+            "Open Settings".into(),
+            "General".into(),
+            "gear",
+        ));
+        commands.push((
+            Command::SwitchLayout,
+            "Switch to the Industrial interface".into(),
+            "Settings".into(),
+            "gear",
+        ));
+        commands.push((
             Command::ToggleTheme,
             "Toggle light or dark theme".into(),
             "Appearance".into(),
@@ -306,6 +429,7 @@ impl Debugger {
             Command::Open(view) => self.open(view),
             Command::TogglePause => self.toggle_pause(),
             Command::Stop => self.history.current.stopped = true,
+            Command::SwitchLayout => self.set_layout(Layout::Industrial),
             Command::FailedRequests => {
                 self.net_status = 2;
                 self.open(View::Network);
@@ -1044,7 +1168,47 @@ impl Debugger {
         if let Some((_, finished)) = group {
             rail = rail.child(finished);
         }
+        let active = self.view == View::Settings;
         rail.child(
+            col()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .px_2()
+                        .mb_1()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color("faint"))
+                        .child("GENERAL"),
+                )
+                .child(
+                    row()
+                        .id("rail-settings")
+                        .gap(px(9.))
+                        .px_2()
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .text_color(color(if active { "fg" } else { "muted" }))
+                        .when(active, |d| {
+                            d.bg(color("sel")).font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(!active, |d| {
+                            d.hover(|s| s.bg(color("surface-2")).text_color(color("fg")))
+                        })
+                        .child(icon("gear", 16.).text_color(color(if active {
+                            "accent"
+                        } else {
+                            "muted"
+                        })))
+                        .child(div().flex_1().child("Settings"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open(View::Settings);
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
             row()
                 .mt_auto()
                 .flex_wrap()
@@ -1291,7 +1455,10 @@ impl Render for Debugger {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_theme(window, cx);
         self.history.current.reconcile_action(self.state_sources);
-        self.tidepool(window, cx)
+        match self.layout {
+            Layout::Tidepool => self.tidepool(window, cx),
+            Layout::Industrial => self.industrial(window, cx),
+        }
     }
 }
 
@@ -1303,6 +1470,7 @@ impl Debugger {
             View::Network => self.network_view(window, cx),
             View::Logs => self.logs_view(window, cx),
             View::Store => self.store_view(window, cx),
+            View::Settings => self.settings_view(cx),
             view => self.placeholder(view),
         };
         col()
@@ -1359,5 +1527,22 @@ impl Debugger {
             .when_some(self.palette, |d, selected| {
                 d.child(self.palette_overlay(selected, cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Layout, Prefs};
+
+    #[test]
+    fn prefs_round_trip_and_tolerate_missing_fields() {
+        let json = serde_json::to_string(&Prefs {
+            layout: Some(Layout::Industrial),
+            dark: Some(false),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"layout":"industrial","dark":false}"#);
+        let empty: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(empty.layout.is_none() && empty.dark.is_none());
     }
 }
