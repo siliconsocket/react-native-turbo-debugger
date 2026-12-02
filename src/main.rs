@@ -1,12 +1,11 @@
 use gpui::*;
-use gpui_component::{Root, Theme, ThemeMode};
-use react_native_turbo_debugger::ui::Debugger;
+use gpui_component::Root;
+use react_native_turbo_debugger::ui::{Assets, Debugger};
 use std::borrow::Cow;
 
 fn main() {
-    Application::new().run(|cx| {
+    Application::new().with_assets(Assets).run(|cx| {
         gpui_component::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
         let fonts: &[&'static [u8]] = &[
             include_bytes!("../assets/fonts/BarlowCondensed-SemiBold.ttf"),
             include_bytes!("../assets/fonts/IBMPlexSans.ttf"),
