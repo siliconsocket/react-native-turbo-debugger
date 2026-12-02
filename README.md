@@ -20,21 +20,28 @@ To reproduce the four iOS and Android cases and verify that Release builds exclu
 
 ## Inspect the demo
 
-- **Expand** fills the workspace with the selected panel. **Restore** or **Esc** returns to the split layout, keeping the current selection and filters.
-- **Console** shows requests, the selected state diff, independent JS and native log streams, and a timeline. Click a request to inspect its response and correlated logs. Click the level label to cycle the filter, type to narrow a stream, or expand an entry to inspect its arguments.
-- **State** shows state history, source switches, Diff, Next, Previous and Raw views, event details and related logs. Use the arrow keys to change actions. Related events require a matching correlation ID within the session. JSON snapshots, response bodies, and log arguments use Monokai-inspired syntax highlighting.
-- **+ Demo event** appends a deterministic Zustand update. **Pause** or a click on the time ruler pins the inspection cursor. Add another event, then **Resume** to see it. **Stop** ends capture for the current run and preserves inspection.
-- **⌘1 / ⌘2** switches between Console and State. In compact windows, **⌘J / ⌘N** selects the JS or native channel and **⌘D** toggles the State details drawer. Tab moves focus between controls.
+The desktop offers two interfaces, chosen in **Settings** and saved for the next launch: **Industrial** (the default), the original Session Console and State Investigation from the first handoff, with its time ruler and Expand/Restore panels, and **Tidepool**, described below. `RNTD_LAYOUT=industrial` or `RNTD_LAYOUT=tidepool` overrides the saved choice for one launch.
+
+In Tidepool, the window has a top bar with the device, app and connection status, a plugin rail, the selected plugin and a status bar. It follows the macOS light or dark appearance, and the moon button switches between them.
+
+The **Device** and **App** pickers list every session captured during the run. When another app or device connects, the previous session stays available for inspection and the new one opens. Live updates keep reaching the connected session while you inspect an earlier one.
+
+- **Network** lists requests newest first. Filter by URL, method or status, then select a request to see its overview and timing, response body and related events.
+- **Logs** merges the JS and native streams. Filter by text, channel or level, and click an entry with arguments to expand them.
+- **Store** lists state transitions with Zustand, Redux and Jotai source toggles. The Diff tab shows each changed path, such as `cart.items[1].qty`. Action, State, Previous and Raw show the payload, related events and snapshots. **Export state** copies the selected snapshot as JSON. Related events require a matching correlation ID within the session.
+- **Layout**, **AsyncStorage**, **Performance** and **Crashes** are placeholders until the React Native package captures that data.
+- **+ Demo event** (Store) appends a deterministic Zustand update. **Pause** pins the inspection cursor while capture continues. Add another event, then **Resume** to see it. **Stop** ends capture for the current run and preserves inspection. **Clear** removes captured requests or logs.
+- **⌘K** opens the command palette. **⌘1–⌘7** or **⌥1–⌥7** opens a plugin, and the arrow keys move the selection in Network and Store. Tab moves focus between controls.
 
 ### Demo scenarios
 
 ```sh
 RNTD_SCENARIO=pending cargo run --locked
-RNTD_SCENARIO=long RNTD_VIEW=state cargo run --locked
+RNTD_SCENARIO=long RNTD_VIEW=store cargo run --locked
 RNTD_SIZE=1024x700 cargo run --locked
 ```
 
-Available scenarios are `empty`, `disconnected`, `pending` and `long`. The default session exercises the missing app icon, missing action payload and HTTP 503 response. All times are elapsed session time.
+Available scenarios are `empty`, `disconnected`, `pending` and `long`. `RNTD_VIEW` opens `network`, `logs`, `store`, `layout` or `settings` (Industrial accepts `state` and `settings`), and `RNTD_THEME` forces `light` or `dark`. The default session exercises the missing app icon, missing action payload and HTTP 503 response. All times are elapsed session time.
 
 ## Project layout
 
@@ -43,7 +50,7 @@ Available scenarios are `empty`, `disconnected`, `pending` and `long`. The defau
 | `session` | Typed session and event data, log channels and correlation |
 | `mock` | Bundled fixture and deterministic appended events |
 | `app` | Capture lifecycle, cursor, visible events and selection |
-| `ui` | GPUI window content, console, investigation and shared theme |
+| `ui` | GPUI window shell, Network, Logs and Store plugins, and the light and dark theme |
 
 ```sh
 cargo fmt --check
@@ -52,6 +59,8 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 ## Window captures
+
+These captures show the previous interface and need to be retaken.
 
 | Window | Session Console | State Investigation |
 | --- | --- | --- |
