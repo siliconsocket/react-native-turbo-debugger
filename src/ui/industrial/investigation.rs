@@ -58,7 +58,7 @@ impl Debugger {
                     ..
                 },
             ..
-        }) = self.capture.selected(&self.capture.action)
+        }) = self.history.current.selected(&self.history.current.action)
         {
             body = body
                 .child(
@@ -91,7 +91,11 @@ impl Debugger {
         if let Some(Panel::Logs { native }) = self.maximized {
             return self.logs(native, true, window, cx);
         }
-        let events: Vec<_> = self.capture.visible_states(self.state_sources).collect();
+        let events: Vec<_> = self
+            .history
+            .current
+            .visible_states(self.state_sources)
+            .collect();
         let mut history = panel()
             .when(self.maximized.is_none(), |d| {
                 d.flex_none()
@@ -129,9 +133,9 @@ impl Debugger {
                 self.button(
                     format!("history-{id}"),
                     "",
-                    self.capture.action.as_ref() == Some(&id),
+                    self.history.current.action.as_ref() == Some(&id),
                     cx,
-                    move |s, _| s.capture.action = Some(id.clone()),
+                    move |s, _| s.history.current.action = Some(id.clone()),
                 )
                 .rounded_none()
                 .h(px(50.))
@@ -177,7 +181,7 @@ impl Debugger {
             .child(self.panel_control(Panel::Inspector, cx));
         let mut code = scroll("code");
         let mut details = scroll("event-details").p_3().gap_2();
-        if let Some(e) = self.capture.selected(&self.capture.action)
+        if let Some(e) = self.history.current.selected(&self.history.current.action)
             && let Data::State {
                 source,
                 store,
@@ -227,7 +231,8 @@ impl Debugger {
                 details = details.child(muted("No payload captured"));
             }
             let linked: Vec<_> = self
-                .capture
+                .history
+                .current
                 .visible()
                 .filter(|o| e.related(o) && matches!(o.data, Data::Network { .. }))
                 .collect();
@@ -245,7 +250,7 @@ impl Debugger {
                         cx,
                         move |s, _| {
                             s.navigate(false);
-                            s.capture.request = Some(id.clone())
+                            s.history.current.request = Some(id.clone())
                         },
                     ));
                 }

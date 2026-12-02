@@ -256,6 +256,21 @@ impl Capture {
         self.action = newest;
     }
 
+    /// Removes captured requests. Requests still in flight are forgotten.
+    pub fn clear_network(&mut self) {
+        self.session
+            .events
+            .retain(|event| !matches!(event.data, Data::Network { .. }));
+        self.pending.clear();
+        self.request = None;
+    }
+
+    pub fn clear_logs(&mut self) {
+        self.session
+            .events
+            .retain(|event| !matches!(event.data, Data::Js(_) | Data::Native(_)));
+    }
+
     pub fn selected(&self, id: &Option<String>) -> Option<&Event> {
         self.visible().find(|e| Some(&e.id) == id.as_ref())
     }
@@ -272,6 +287,115 @@ impl Capture {
         self.sequence += 1;
     }
 }
+/// Sessions captured during this run. `current` is on screen; earlier or background sessions wait in
+/// the archive. Bridge updates always go to the newest live session, even while another one is shown.
+pub struct History {
+    pub current: Capture,
+    current_order: usize,
+    archive: Vec<(usize, Capture)>,
+    /// Archive index of the session receiving bridge updates, or `None` when it is `current`.
+    sink: Option<usize>,
+    next_order: usize,
+}
+
+/// A session listed in the device and app pickers. `slot` is `None` for the session on screen.
+pub struct SessionEntry<'a> {
+    pub slot: Option<usize>,
+    pub session: &'a Session,
+    pub receiving: bool,
+    pub connected: bool,
+}
+
+const ARCHIVED_SESSIONS: usize = 8;
+
+impl History {
+    pub fn new(current: Capture) -> Self {
+        Self {
+            current,
+            current_order: 0,
+            archive: Vec::new(),
+            sink: None,
+            next_order: 1,
+        }
+    }
+
+    pub fn ingest(&mut self, update: Update) {
+        let order = self.next_order;
+        let (sink_order, sink) = match self.sink {
+            None => (&mut self.current_order, &mut self.current),
+            Some(index) => {
+                let (order, capture) = &mut self.archive[index];
+                (order, capture)
+            }
+        };
+        let reconnect = matches!(update, Update::Message(Message::Hello { .. }));
+        if reconnect && !sink.stopped && !sink.session.events.is_empty() {
+            let previous = std::mem::replace(sink, Capture::live());
+            let previous_order = std::mem::replace(sink_order, order);
+            self.next_order += 1;
+            self.archive.push((previous_order, previous));
+            self.trim();
+        }
+        match self.sink {
+            None => self.current.ingest(update),
+            Some(index) => self.archive[index].1.ingest(update),
+        }
+    }
+
+    fn trim(&mut self) {
+        while self.archive.len() > ARCHIVED_SESSIONS {
+            let oldest = self
+                .archive
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != self.sink)
+                .min_by_key(|(_, (order, _))| *order)
+                .map(|(index, _)| index)
+                .expect("an archived session that is not receiving updates");
+            self.archive.remove(oldest);
+            if let Some(sink) = &mut self.sink
+                && *sink > oldest
+            {
+                *sink -= 1;
+            }
+        }
+    }
+
+    /// Puts the archived session at `slot` on screen.
+    pub fn show(&mut self, slot: usize) {
+        let (order, capture) = &mut self.archive[slot];
+        std::mem::swap(&mut self.current, capture);
+        std::mem::swap(&mut self.current_order, order);
+        self.sink = match self.sink {
+            None => Some(slot),
+            Some(index) if index == slot => None,
+            other => other,
+        };
+    }
+
+    /// All sessions, oldest first.
+    pub fn sessions(&self) -> Vec<SessionEntry<'_>> {
+        let mut entries: Vec<_> = std::iter::once((self.current_order, None, &self.current))
+            .chain(
+                self.archive
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (order, capture))| (*order, Some(index), capture)),
+            )
+            .collect();
+        entries.sort_by_key(|(order, ..)| *order);
+        entries
+            .into_iter()
+            .map(|(_, slot, capture)| SessionEntry {
+                slot,
+                session: &capture.session,
+                receiving: slot == self.sink,
+                connected: capture.connected,
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +555,76 @@ mod tests {
         c.stopped = true;
         c.append();
         assert_eq!(c.visible().count(), 7);
+    }
+
+    #[test]
+    fn clearing_keeps_other_event_kinds() {
+        let mut c = Capture::new(mock::fixture());
+        c.request = Some("r2".into());
+        c.clear_network();
+        assert!(c.request.is_none());
+        assert!(c.visible().all(|e| !matches!(e.data, Data::Network { .. })));
+        c.clear_logs();
+        assert!(c.visible().all(|e| matches!(e.data, Data::State { .. })));
+        assert_eq!(c.selected(&c.action).unwrap().id, "a1");
+    }
+
+    #[test]
+    fn reconnecting_archives_the_previous_session_and_keeps_live_updates_flowing() {
+        let hello = |device: &str| {
+            Update::Message(Message::Hello {
+                version: 1,
+                app: "Demo".into(),
+                device: device.into(),
+                platform: "iOS".into(),
+            })
+        };
+        let start = |id: &str| {
+            Update::Message(Message::Start {
+                id: id.into(),
+                at_ms: 1,
+                method: "GET".into(),
+                path: "localhost/demo".into(),
+                correlation_id: None,
+            })
+        };
+        let mut history = History::new(Capture::live());
+        history.ingest(hello("iPhone"));
+        history.ingest(start("a"));
+        history.ingest(Update::Disconnected);
+        history.ingest(hello("Pixel"));
+        let devices: Vec<_> = history
+            .sessions()
+            .iter()
+            .map(|entry| entry.session.device.clone())
+            .collect();
+        assert_eq!(devices, ["iPhone · iOS", "Pixel · iOS"]);
+        assert!(history.current.session.device.starts_with("Pixel"));
+
+        history.show(0);
+        assert!(history.current.session.device.starts_with("iPhone"));
+        history.ingest(start("b"));
+        assert_eq!(history.current.session.events.len(), 1);
+        let receiving: Vec<_> = history.sessions().iter().map(|e| e.receiving).collect();
+        assert_eq!(receiving, [false, true]);
+
+        let pixel = history.sessions()[1].slot.unwrap();
+        history.show(pixel);
+        assert_eq!(history.current.session.events.len(), 1);
+        assert!(history.sessions()[1].receiving);
+    }
+
+    #[test]
+    fn a_hello_before_any_event_reuses_the_session() {
+        let mut history = History::new(Capture::live());
+        for device in ["iPhone", "iPhone"] {
+            history.ingest(Update::Message(Message::Hello {
+                version: 1,
+                app: "Demo".into(),
+                device: device.into(),
+                platform: "iOS".into(),
+            }));
+        }
+        assert_eq!(history.sessions().len(), 1);
     }
 }
