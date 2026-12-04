@@ -1,12 +1,14 @@
 mod code;
 mod console;
 mod investigation;
+mod launcher;
 mod theme;
 
+use crate::launcher::LauncherBackend;
 use crate::{app::Capture, bridge, mock, session::*};
 use gpui::{prelude::*, *};
 use gpui_component::{Sizable, Theme, input::InputState, switch::Switch};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 use theme::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +23,8 @@ enum Panel {
 }
 
 pub struct Debugger {
+    launcher: launcher::LauncherState,
+    devices_view: bool,
     maximized: Option<Panel>,
     capture: Capture,
     live: bool,
@@ -38,6 +42,14 @@ pub struct Debugger {
 
 impl Debugger {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_launcher(window, cx, None)
+    }
+
+    pub fn with_launcher(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        backend: Option<Arc<dyn LauncherBackend>>,
+    ) -> Self {
         Theme::global_mut(cx).highlight_theme = code::syntax_theme();
         let scenario = std::env::var("RNTD_SCENARIO").unwrap_or_default();
         let live = std::env::var("RNTD_LIVE").as_deref() == Ok("1");
@@ -92,6 +104,8 @@ impl Debugger {
         let focus = cx.focus_handle();
         focus.focus(window);
         Self {
+            launcher: launcher::LauncherState::new(backend),
+            devices_view: false,
             maximized: None,
             capture,
             live,
@@ -110,6 +124,7 @@ impl Debugger {
 
     fn navigate(&mut self, state: bool) {
         self.maximized = None;
+        self.devices_view = false;
         self.state_view = state;
     }
 
@@ -182,7 +197,9 @@ impl Render for Debugger {
         self.capture.reconcile_action(self.state_sources);
         let width = f32::from(window.viewport_size().width);
         let rail = width < 1280.;
-        let title = if self.state_view {
+        let title = if self.devices_view {
+            "DEVICES"
+        } else if self.state_view {
             "STATE INVESTIGATION"
         } else {
             "SESSION CONSOLE"
@@ -240,7 +257,7 @@ impl Render for Debugger {
                 },
             ));
         let sidebar = col()
-            .w(px(if rail { 52. } else { 168. }))
+            .w(px(if rail { 88. } else { 168. }))
             .flex_none()
             .bg(rgb(0x202326))
             .border_r_1()
@@ -250,23 +267,36 @@ impl Render for Debugger {
             .child(self.button(
                 "console",
                 if rail { "›_" } else { "›_    Console" },
-                !self.state_view,
+                !self.state_view && !self.devices_view,
                 cx,
                 |s, _| s.navigate(false),
             ))
             .child(self.button(
                 "state",
                 if rail { "◇" } else { "◇    State" },
-                self.state_view,
+                self.state_view && !self.devices_view,
                 cx,
                 |s, _| s.navigate(true),
+            ))
+            .child(self.button(
+                "devices",
+                if rail { "Devices" } else { "▣    Devices" },
+                self.devices_view,
+                cx,
+                |s, cx| {
+                    s.devices_view = true;
+                    s.maximized = None;
+                    if !s.launcher.loaded && !s.launcher.pending {
+                        s.refresh_devices(cx);
+                    }
+                },
             ));
         let toolbar = row()
             .h(px(44.))
             .flex_none()
             .gap_2()
             .child(heading(title))
-            .when(self.state_view, |d| {
+            .when(self.state_view && !self.devices_view, |d| {
                 d.child(
                     row()
                         .gap_3()
@@ -285,14 +315,19 @@ impl Render for Debugger {
                         )),
                 )
             })
-            .when(!self.state_view, |d| d.child(muted("React Native")))
-            .child(div().flex_1())
-            .when(self.state_view && rail && self.maximized.is_none(), |d| {
-                d.child(self.button("details", "Details", self.drawer, cx, |s, _| {
-                    s.drawer = !s.drawer
-                }))
+            .when(!self.state_view && !self.devices_view, |d| {
+                d.child(muted("React Native"))
             })
-            .when(!self.capture.stopped, |d| {
+            .child(div().flex_1())
+            .when(
+                !self.devices_view && self.state_view && rail && self.maximized.is_none(),
+                |d| {
+                    d.child(self.button("details", "Details", self.drawer, cx, |s, _| {
+                        s.drawer = !s.drawer
+                    }))
+                },
+            )
+            .when(!self.devices_view && !self.capture.stopped, |d| {
                 d.child(self.button(
                     "pause",
                     if self.capture.pinned.is_some() {
@@ -311,26 +346,30 @@ impl Render for Debugger {
                     },
                 ))
             })
-            .child(self.button(
-                "stop",
-                if self.capture.stopped {
-                    "■ Stopped"
-                } else {
-                    "■ Stop"
-                },
-                false,
-                cx,
-                |s, _| s.capture.stopped = true,
-            ))
+            .when(!self.devices_view, |d| {
+                d.child(self.button(
+                    "stop",
+                    if self.capture.stopped {
+                        "■ Stopped"
+                    } else {
+                        "■ Stop"
+                    },
+                    false,
+                    cx,
+                    |s, _| s.capture.stopped = true,
+                ))
+            })
             .when(
-                !self.live && !self.capture.stopped && self.capture.connected,
+                !self.devices_view && !self.live && !self.capture.stopped && self.capture.connected,
                 |d| {
                     d.child(self.button("append", "+ Demo event", false, cx, |s, _| {
                         s.capture.append()
                     }))
                 },
             );
-        let content = if self.state_view {
+        let content = if self.devices_view {
+            self.devices_panel(cx)
+        } else if self.state_view {
             self.investigation(width, window, cx)
         } else {
             self.console(width, window, cx)
