@@ -5,6 +5,7 @@ pub mod device_backend;
 pub mod launcher;
 pub mod mock;
 pub mod session;
+pub mod studio;
 pub mod ui;
 #[cfg(unix)]
 pub mod yozumi;
