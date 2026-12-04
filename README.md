@@ -18,17 +18,14 @@ Install the debug package from a local npm tarball, configure the app's Debug bu
 
 To reproduce the four iOS and Android cases and verify that Release builds exclude the collector, follow the [network and state test runbook](docs/NETWORK_TEST_RUNBOOK.md).
 
-### Start an existing device (optional)
+### Manage local virtual devices (optional)
 
-The Devices panel lists existing Android Studio SDK AVDs and, optionally, Xcode simulators through Yozumi. Install the Android SDK emulator and set `ANDROID_HOME` or `ANDROID_SDK_ROOT` to the SDK root (or put its `emulator` directory on `PATH`). The emulator uses its normal AVD lookup; if the debugger runs with a different HOME, set `ANDROID_AVD_HOME` to the existing AVD directory. No devices are created. Android never uses Yozumi's Android inventory.
+Open **Devices** in the debugger window. **Virtual devices** and **System images** each have **Android** and **iOS** tabs. Start an existing device, open a running iOS simulator, or use **Create device** to choose a platform, installed image or runtime, compatible hardware profile or model, and a name. Creating a device does not start it or attach the capture session.
 
-For iOS, install Yozumi and set `RNTD_YOZUMI_BIN` to its absolute executable path, for example:
+- **Android:** Install the Android Studio SDK emulator. Set `ANDROID_HOME` or `ANDROID_SDK_ROOT` to the SDK root, or put the emulator directory on `PATH`. This uses the normal AVD lookup; use `ANDROID_AVD_HOME` to select an existing AVD directory. Catalog and creation require the SDK Command-line Tools. Android image installation may require accepting the license separately in Android Studio. Stop is available only when the debugger can verify the exact local emulator.
+- **iOS:** Install full Xcode and select it in **Xcode → Settings → Locations**, or set an absolute `DEVELOPER_DIR` when launching the debugger. Inventory, boot, shutdown and creation use that Xcode's `simctl`; Open requests that Xcode's Simulator app. Only installed, available runtimes with confirmed compatible models support creation. Install runtimes in **Xcode → Settings → Components**; downloading iOS runtimes is not supported in the debugger.
 
-```sh
-RNTD_YOZUMI_BIN="/Applications/Yozumi.app/Contents/MacOS/Yozumi" cargo run --locked
-```
-
-Open **Devices**, select an existing target and choose **Start**. Each platform can work independently; configuration and inventory warnings appear in the panel. This requests a device start, not application launch or live capture. See [launcher validation](docs/HANDOFF.md#validate-the-device-launcher) for verification and timeout caveats.
+Tool availability and errors are independent by platform. A start, open or stop acknowledgement is not a readiness check; refresh and verify the exact target before retrying. To explore without invoking either SDK, use `RNTD_LIVE=0 RNTD_STUDIO_DEMO=1 cargo run --locked`. See the [Devices walkthrough](docs/DEVICE_STUDIO_UI.md).
 
 ## Inspect the demo
 

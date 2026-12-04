@@ -1,0 +1,303 @@
+//! Exercise the embedded GPUI workspace through its controls, with the real
+//! provider adapters pointed exclusively at subprocess recorders.
+use super::{Draft, Resource, Target};
+use crate::{
+    studio::StudioProviders,
+    studio_android::tests::{DOWNLOADABLE, Fixture as AndroidFixture, IMAGE},
+    studio_ios::tests::{BOOTED, Fixture as IosFixture, IOS, PHONE, SHUTDOWN},
+    ui::Debugger,
+};
+use gpui::{App, AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui_component::{Root, Theme, ThemeMode};
+use serde_json::json;
+use std::sync::Arc;
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn inspect<R>(
+    view: &Entity<Debugger>,
+    cx: &mut VisualTestContext,
+    f: impl FnOnce(&Debugger, &App) -> R,
+) -> R {
+    cx.update(|_, cx| f(view.read(cx), cx))
+}
+
+fn target(view: &Entity<Debugger>, cx: &mut VisualTestContext, expected: Resource) {
+    inspect(view, cx, |s, _| {
+        assert!(s.devices_view);
+        assert_eq!(s.studio.resource(), expected);
+        assert!(s.studio.reads.is_empty());
+        assert!(s.studio.pending.is_none());
+    });
+}
+
+fn create_selection(cx: &mut VisualTestContext, platform: Target) {
+    click(cx, "studio-images");
+    click(
+        cx,
+        match platform {
+            Target::Android => "studio-create-image-system-images;android-35;google_apis;arm64-v8a",
+            Target::Ios => "studio-create-image-com.apple.CoreSimulator.SimRuntime.iOS-18-1",
+        },
+    );
+    click(cx, "studio-profiles");
+    click(
+        cx,
+        match platform {
+            Target::Android => "studio-create-profile-Nexus 10",
+            Target::Ios => "studio-create-profile-com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+        },
+    );
+}
+
+fn create_reset(view: &Entity<Debugger>, cx: &mut VisualTestContext, platform: Target) {
+    inspect(view, cx, |s, cx| {
+        let Some(Draft::Create(draft)) = &s.studio.dialog else {
+            panic!("expected create dialog");
+        };
+        assert_eq!(draft.target, platform);
+        assert!(draft.image.is_none() && draft.profile.is_none() && draft.options.is_none());
+        assert!(s.studio.name.read(cx).value().is_empty());
+        assert!(s.studio.dialog_error.is_none());
+    });
+}
+
+fn inventory_contains(view: &Entity<Debugger>, cx: &mut VisualTestContext, name: &str) {
+    inspect(view, cx, |s, _| {
+        let resource = s.studio.resource();
+        let rows = s
+            .studio
+            .library(resource.target())
+            .devices
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert!(rows.devices.iter().any(|row| row.name == name));
+    });
+}
+
+#[gpui::test]
+fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestAppContext) {
+    let android = AndroidFixture::new();
+    android.seed_running();
+    android.mode("record-state");
+    let ios = IosFixture::new();
+    ios.flag("record-state");
+    let providers = StudioProviders::new(
+        Ok(Arc::new(android.connected_provider())),
+        Ok(Arc::new(ios.connected_provider())),
+    );
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+    });
+    let mut debugger = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Debugger::with_session(window, cx, providers, false, "", false));
+        debugger = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = debugger.unwrap();
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.run_until_parked();
+
+    click(cx, "pause");
+    let before = inspect(&view, cx, |s, _| {
+        (s.capture.pinned, s.capture.session.events.len())
+    });
+    assert!(before.0.is_some());
+    click(cx, "state");
+    click(cx, "devices");
+    target(&view, cx, Resource::Devices(Target::Android));
+    inventory_contains(&view, cx, "Pixel_Test");
+    assert!(cx.debug_bounds("iOS Simulator").is_none());
+
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("nonmatching");
+    inspect(&view, cx, |s, cx| {
+        assert_eq!(s.studio.search.read(cx).value().as_str(), "nonmatching");
+    });
+    assert!(cx.debug_bounds("No matching devices").is_some());
+    cx.simulate_keystrokes("escape");
+    let call_count = android.calls().len();
+    click(cx, "studio-refresh");
+    assert_eq!(android.calls()[call_count]["args"], json!(["-list-avds"]));
+    click(cx, "studio-Android-stop-row-0");
+    click(cx, "studio-dialog-cancel");
+    assert!(!android.calls().iter().any(|call| call["args"][3] == "kill"));
+    click(cx, "studio-Android-stop-row-0");
+    click(cx, "studio-dialog-submit");
+    click(cx, "studio-Android-start-row-0");
+    inspect(&view, cx, |s, _| {
+        assert!(matches!(&s.studio.message, Some(Ok(s)) if s.contains("launch requested")));
+    });
+
+    click(cx, "System images");
+    target(&view, cx, Resource::Catalog(Target::Android));
+    let download = "studio-Android-image-system-images;android-36;google_apis_playstore;arm64-v8a";
+    click(cx, download);
+    cx.simulate_keystrokes("escape");
+    assert!(
+        !android
+            .calls()
+            .iter()
+            .any(|call| call["args"][1] == "--install")
+    );
+    click(cx, download);
+    click(cx, "studio-dialog-submit");
+    inspect(&view, cx, |s, _| {
+        let catalog = s.studio.android.catalog.as_ref().unwrap().as_ref().unwrap();
+        assert!(
+            catalog
+                .iter()
+                .any(|row| row.id == DOWNLOADABLE && row.installed && !row.can_download)
+        );
+    });
+    click(cx, "studio-tab-iOS");
+    target(&view, cx, Resource::Catalog(Target::Ios));
+    inspect(&view, cx, |s, _| {
+        let catalog = s.studio.ios.catalog.as_ref().unwrap().as_ref().unwrap();
+        assert!(catalog.iter().any(|row| row.id == IOS && row.installed));
+        assert!(catalog.iter().all(|row| !row.can_download));
+    });
+    click(
+        cx,
+        "studio-iOS-image-com.apple.CoreSimulator.SimRuntime.iOS-18-1",
+    );
+    inspect(&view, cx, |s, _| {
+        let Some(Draft::Create(draft)) = &s.studio.dialog else {
+            panic!("expected create from catalog");
+        };
+        assert_eq!(draft.target, Target::Ios);
+        assert_eq!(draft.image.as_deref(), Some(IOS));
+        assert!(draft.profile.is_none());
+    });
+    click(cx, "studio-dialog-cancel");
+    target(&view, cx, Resource::Catalog(Target::Ios));
+    ios.assert_launches(&[]);
+
+    click(cx, "Virtual devices");
+    target(&view, cx, Resource::Devices(Target::Android));
+    click(cx, "studio-tab-iOS");
+    target(&view, cx, Resource::Devices(Target::Ios));
+    click(cx, "studio-iOS-start-row-1"); // Start a stopped simulator, then Open it.
+    click(cx, "studio-iOS-start-row-1");
+    click(cx, "studio-iOS-stop-row-0");
+    cx.simulate_keystrokes("escape");
+    click(cx, "studio-iOS-stop-row-0");
+    click(cx, "studio-dialog-submit");
+    ios.assert_launches(&[
+        json!(["simctl", "boot", SHUTDOWN]),
+        ios.open_call(SHUTDOWN),
+        ios.open_call(SHUTDOWN),
+        json!(["simctl", "shutdown", BOOTED]),
+    ]);
+
+    click(cx, "studio-create");
+    create_reset(&view, cx, Target::Ios);
+    click(cx, "studio-create-Android");
+    create_reset(&view, cx, Target::Android);
+    create_selection(cx, Target::Android);
+    cx.simulate_input("New_Pixel");
+    android.mode("profile-removed"); // The listed profile disappears at execution time.
+    click(cx, "studio-dialog-submit");
+    inspect(&view, cx, |s, _| {
+        assert!(
+            s.studio
+                .dialog_error
+                .as_deref()
+                .unwrap()
+                .contains("no longer available")
+        );
+    });
+    assert!(!android.calls().iter().any(|row| row["args"][0] == "create"));
+    click(cx, "studio-create-iOS");
+    create_reset(&view, cx, Target::Ios);
+    click(cx, "studio-dialog-submit"); // No stale cross-platform send.
+    create_selection(cx, Target::Ios);
+    cx.simulate_keystrokes("cmd-z");
+    inspect(&view, cx, |s, cx| {
+        assert!(s.studio.name.read(cx).value().is_empty())
+    });
+    cx.simulate_input("QA phone");
+    click(cx, "studio-dialog-submit");
+    target(&view, cx, Resource::Devices(Target::Ios));
+    inventory_contains(&view, cx, "QA phone");
+    ios.assert_launches(&[
+        json!(["simctl", "boot", SHUTDOWN]),
+        ios.open_call(SHUTDOWN),
+        ios.open_call(SHUTDOWN),
+        json!(["simctl", "shutdown", BOOTED]),
+        json!(["simctl", "create", "QA phone", PHONE, IOS]),
+    ]);
+
+    // Use the compact layout to create on Android; verify success switches the inventory tab.
+    cx.simulate_resize(size(px(1024.), px(700.)));
+    cx.run_until_parked();
+    android.mode("record-state");
+    click(cx, "studio-create");
+    create_reset(&view, cx, Target::Ios);
+    click(cx, "studio-create-Android");
+    create_selection(cx, Target::Android);
+    cx.simulate_input("New_Pixel");
+    cx.simulate_keystrokes("enter");
+    target(&view, cx, Resource::Devices(Target::Android));
+    inventory_contains(&view, cx, "New_Pixel");
+
+    let mutating: Vec<_> = android
+        .calls()
+        .into_iter()
+        .filter(|row| !row["stdin"].is_null())
+        .collect();
+    let mut actual: Vec<_> = mutating.iter().map(|row| row["args"].to_string()).collect();
+    let mut expected: Vec<_> = [
+        json!(["-s", "emulator-5554", "emu", "kill"]),
+        json!(["-avd", "Pixel_Test"]),
+        json!([android.expected_sdk_arg(), "--install", DOWNLOADABLE]),
+        json!([
+            "create",
+            "avd",
+            "--name",
+            "New_Pixel",
+            "--package",
+            IMAGE,
+            "--device",
+            "Nexus 10",
+            "--path",
+            android.expected_create_path()
+        ]),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect();
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+    assert!(mutating.iter().all(|row| row["stdin"] == ""));
+
+    click(cx, "System images");
+    click(cx, "studio-refresh");
+    cx.simulate_keystrokes("escape escape");
+    inspect(&view, cx, |s, app| {
+        assert!(!s.devices_view && s.state_view);
+        assert_eq!(app.windows().len(), 1);
+        assert_eq!((s.capture.pinned, s.capture.session.events.len()), before);
+    });
+    cx.simulate_keystrokes("cmd-1");
+    click(cx, "append");
+    click(cx, "pause");
+    click(cx, "stop");
+    inspect(&view, cx, |s, _| {
+        assert!(!s.state_view && s.capture.stopped);
+        assert!(s.capture.pinned.is_none());
+        assert_eq!(s.capture.session.events.len(), before.1 + 1);
+    });
+}

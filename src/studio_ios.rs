@@ -1,23 +1,19 @@
-//! Device Studio lists and opens iOS devices through Yozumi. Xcode is used
-//! only for the installed catalog and for a revalidated shutdown or create.
+//! Inventory and simulator operations scoped to one selected Xcode.
 
-use crate::launcher::{Device, DeviceId, LauncherError, Platform};
+use crate::launcher::{DeviceId, LauncherError, Platform};
 use crate::studio::{
     CatalogItem, Profile, StudioAction, StudioDevice, StudioDeviceState, StudioInventory,
     StudioProvider,
 };
-use crate::yozumi::{YozumiBackend, nonblocking, poll, remaining};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
     env,
     ffi::OsString,
-    io::{self, Read},
-    os::fd::AsFd,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Command,
     sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const RUNTIME_PREFIX: &str = "com.apple.CoreSimulator.SimRuntime.";
@@ -26,27 +22,66 @@ const TYPE_PREFIX: &str = "com.apple.CoreSimulator.SimDeviceType.";
 const DOWNLOAD_GUIDANCE: &str = "Install iOS simulator runtimes in Xcode Settings → Components.";
 
 pub struct IosStudioProvider {
-    yozumi: YozumiBackend,
     xcode: Xcode,
     mutation: Mutex<()>,
 }
 
 impl IosStudioProvider {
-    pub fn from_env() -> Result<Self, LauncherError> {
-        Ok(Self {
-            yozumi: YozumiBackend::from_env()?.ok_or(LauncherError::Unconfigured)?,
+    pub fn from_env() -> Self {
+        Self {
             xcode: Xcode::from_env(),
             mutation: Mutex::new(()),
-        })
+        }
+    }
+
+    fn current_device<'a>(
+        &self,
+        snapshot: &'a Snapshot,
+        id: &DeviceId,
+    ) -> Result<&'a SimDevice, LauncherError> {
+        snapshot
+            .ios_devices()
+            .find(|(runtime, device)| {
+                device.udid == id.0 && device.is_available && runtime.is_available
+            })
+            .map(|(_, device)| device)
+            .ok_or_else(|| {
+                provider(
+                    "The exact simulator is no longer available in this Xcode; refresh Devices",
+                )
+            })
     }
 
     fn start(&self, id: &DeviceId) -> Result<String, LauncherError> {
         if !is_uuid(&id.0) {
             return Err(provider("Invalid iOS simulator UUID"));
         }
-        self.yozumi
-            .start_ios_for_studio(id, self.xcode.context().ok())
-            .map(|ack| ack.message)
+        let context = self.xcode.context()?;
+        let snapshot = self.xcode.snapshot(context)?;
+        let device = self.current_device(&snapshot, id)?;
+        if !matches!(device.state.as_str(), "Shutdown" | "Booted") {
+            return Err(provider(
+                "The selected simulator is not ready to start or open; refresh Devices",
+            ));
+        }
+        let simulator = self.xcode.simulator_app(context)?;
+        let booting = device.state == "Shutdown";
+        if booting {
+            self.xcode.mutate(context, &["boot", &id.0], "iOS Start")?;
+        }
+        if let Err(error) = self.xcode.open(context, &simulator, id) {
+            if booting && !matches!(error, LauncherError::ActionTimeout(_)) {
+                return Err(provider(format!(
+                    "Xcode accepted the boot request, but Simulator could not be opened: {error}. Refresh Devices before retrying."
+                )));
+            }
+            return Err(error);
+        }
+        if booting {
+            Ok("Simulator boot and open requested; refresh to check its state".into())
+        } else {
+            Ok("Simulator window requested for the selected device".into())
+        }
     }
 
     fn stop(&self, id: &DeviceId) -> Result<String, LauncherError> {
@@ -54,16 +89,10 @@ impl IosStudioProvider {
             return Err(provider("Invalid iOS simulator UUID"));
         }
         let context = self.xcode.context()?;
-        let inventory = self.yozumi.list_ios_for_studio(Some(context))?;
-        let device = inventory
-            .devices
-            .iter()
-            .find(|device| device.platform == Platform::Ios && device.id == *id)
-            .ok_or_else(|| provider("The selected iOS simulator is no longer listed in Yozumi"))?;
         let snapshot = self.xcode.snapshot(context)?;
-        if !snapshot.can_stop(device) {
+        if self.current_device(&snapshot, id)?.state != "Booted" {
             return Err(provider(
-                "The selected simulator is not confirmed booted in the same iOS runtime by Yozumi and Xcode; refresh devices",
+                "The selected simulator is not booted in this Xcode; refresh Devices",
             ));
         }
         self.xcode
@@ -75,12 +104,7 @@ impl IosStudioProvider {
         if !identifier(image, IOS_PREFIX) || !identifier(profile, TYPE_PREFIX) {
             return Err(provider("Invalid iOS runtime or simulator model ID"));
         }
-        if !valid_label(name, 100)
-            || name.trim() != name
-            || name.starts_with('-')
-            || name.contains(['/', '\\'])
-            || matches!(name, "." | "..")
-        {
+        if !crate::studio::valid_device_name(&Platform::Ios, name) {
             return Err(provider(
                 "Enter a simulator name (1–100 bytes, with no surrounding spaces, leading dash or path separators)",
             ));
@@ -143,60 +167,47 @@ impl StudioProvider for IosStudioProvider {
     }
 
     fn inventory_with_warnings(&self) -> Result<StudioInventory, LauncherError> {
-        let context = self.xcode.context();
-        let inventory = self
-            .yozumi
-            .list_ios_for_studio(context.as_ref().ok().copied())?;
-        let mut warnings = inventory.warnings;
-        // Yozumi remains the source of inventory. An Xcode failure must not
-        // remove otherwise usable rows or prevent exact Yozumi Start/Open.
-        let snapshot = if inventory
-            .devices
-            .iter()
-            .any(|device| device.state.as_deref() == Some("Booted"))
-        {
-            match context.and_then(|context| self.xcode.snapshot(context)) {
-                Ok(snapshot) => Some(snapshot),
-                Err(error) => {
-                    warnings.push(format!("Xcode Stop unavailable: {error}"));
-                    None
-                }
-            }
+        let context = self.xcode.context()?;
+        let snapshot = self.xcode.snapshot(context)?;
+        let can_open = self.xcode.simulator_app(context).is_ok();
+        let warnings = if can_open {
+            vec![]
         } else {
-            None
+            vec![
+                "Simulator.app is missing from the selected Xcode; Start and Open are unavailable."
+                    .into(),
+            ]
         };
-        let mut devices = Vec::with_capacity(inventory.devices.len());
-        for device in inventory.devices {
-            let state = match device.state.as_deref() {
-                Some("Shutdown") => StudioDeviceState::Stopped,
-                Some("Booted") => StudioDeviceState::Running,
-                Some("Booting" | "Shutting Down" | "Creating") => StudioDeviceState::Busy,
-                _ => StudioDeviceState::Unknown,
-            };
-            let can_stop = snapshot.as_ref().is_some_and(|s| s.can_stop(&device));
-            let can_start = is_uuid(&device.id.0)
-                && matches!(
+        let devices = snapshot
+            .ios_devices()
+            .map(|(runtime, device)| {
+                let available = runtime.is_available && device.is_available;
+                let state = match (available, device.state.as_str()) {
+                    (true, "Shutdown") => StudioDeviceState::Stopped,
+                    (true, "Booted") => StudioDeviceState::Running,
+                    (true, "Booting" | "Shutting Down" | "Creating") => StudioDeviceState::Busy,
+                    _ => StudioDeviceState::Unknown,
+                };
+                StudioDevice {
+                    id: DeviceId(device.udid.clone()),
+                    name: device.name.clone(),
+                    platform: Platform::Ios,
+                    system: runtime.name.clone(),
+                    detail: if available {
+                        device.state.clone()
+                    } else {
+                        "Unavailable in Xcode".into()
+                    },
                     state,
-                    StudioDeviceState::Stopped | StudioDeviceState::Running
-                );
-            let mut detail = format!(
-                "Yozumi · {}",
-                device.state.unwrap_or_else(|| "Unknown".into())
-            );
-            if state == StudioDeviceState::Running && !can_stop {
-                detail.push_str(" · Stop not confirmed by Xcode");
-            }
-            devices.push(StudioDevice {
-                id: device.id,
-                name: device.name,
-                platform: Platform::Ios,
-                system: device.version,
-                detail,
-                state,
-                can_start,
-                can_stop,
-            });
-        }
+                    can_start: can_open
+                        && matches!(
+                            state,
+                            StudioDeviceState::Stopped | StudioDeviceState::Running
+                        ),
+                    can_stop: state == StudioDeviceState::Running,
+                }
+            })
+            .collect();
         Ok(StudioInventory { devices, warnings })
     }
 
@@ -229,6 +240,7 @@ impl StudioProvider for IosStudioProvider {
 struct Xcode {
     xcrun: PathBuf,
     xcode_select: PathBuf,
+    open: PathBuf,
     override_dir: Option<OsString>,
     pinned_dir: OnceLock<PathBuf>,
     read_timeout: Duration,
@@ -240,6 +252,7 @@ impl Xcode {
         Self {
             xcrun: "/usr/bin/xcrun".into(),
             xcode_select: "/usr/bin/xcode-select".into(),
+            open: "/usr/bin/open".into(),
             override_dir: env::var_os("DEVELOPER_DIR"),
             pinned_dir: OnceLock::new(),
             read_timeout: Duration::from_secs(10),
@@ -302,6 +315,37 @@ impl Xcode {
             "Xcode simulator inventory",
         )?;
         Snapshot::parse(&output)
+    }
+
+    fn simulator_app(&self, context: &Path) -> Result<PathBuf, LauncherError> {
+        let app = context.join("Applications/Simulator.app");
+        if app
+            .canonicalize()
+            .is_ok_and(|resolved| resolved.starts_with(context) && resolved.is_dir())
+        {
+            Ok(app)
+        } else {
+            Err(LauncherError::InvalidConfiguration(
+                "Simulator.app not found in the selected Xcode".into(),
+            ))
+        }
+    }
+
+    fn open(&self, context: &Path, app: &Path, id: &DeviceId) -> Result<(), LauncherError> {
+        run(
+            Command::new(&self.open)
+                .env("DEVELOPER_DIR", context)
+                .arg("-a")
+                .arg(app)
+                .args(["--args", "-CurrentDeviceUDID", &id.0]),
+            self.action_timeout,
+            "iOS Open",
+        )
+        .map(|_| ())
+        .map_err(|error| match error {
+            LauncherError::Timeout => LauncherError::ActionTimeout("iOS Open"),
+            other => other,
+        })
     }
 
     fn mutate(
@@ -501,84 +545,17 @@ impl Snapshot {
             .collect()
     }
 
-    fn can_stop(&self, device: &Device) -> bool {
-        let version = device
-            .version
-            .strip_prefix("iOS ")
-            .unwrap_or(&device.version);
-        device.platform == Platform::Ios
-            && device.state.as_deref() == Some("Booted")
-            && is_uuid(&device.id.0)
-            && self.devices.iter().any(|(id, devices)| {
-                self.ios_runtime(id)
-                    .is_some_and(|runtime| runtime.is_available && runtime.version == version)
-                    && devices.iter().any(|row| {
-                        row.udid == device.id.0 && row.is_available && row.state == "Booted"
-                    })
-            })
-    }
-}
-
-struct DirectChild(Child);
-
-impl Drop for DirectChild {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+    fn ios_devices(&self) -> impl Iterator<Item = (&Runtime, &SimDevice)> {
+        self.devices
+            .iter()
+            .filter_map(|(id, rows)| self.ios_runtime(id).map(|runtime| (runtime, rows)))
+            .flat_map(|(runtime, rows)| rows.iter().map(move |device| (runtime, device)))
     }
 }
 
 fn run(command: &mut Command, timeout: Duration, purpose: &str) -> Result<Vec<u8>, LauncherError> {
-    const MAX_OUTPUT: usize = 2 * 1024 * 1024;
-    let deadline = Instant::now() + timeout;
-    let transport = |error: io::Error| LauncherError::Transport(format!("{purpose}: {error}"));
-    let mut child = DirectChild(
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(transport)?,
-    );
-    let mut stdout = child.0.stdout.take().expect("piped stdout");
-    nonblocking(stdout.as_fd())?;
-    let mut output = Vec::new();
-    let mut chunk = [0; 8192];
-    loop {
-        remaining(deadline)?;
-        match stdout.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(size) if output.len() + size <= MAX_OUTPUT => {
-                output.extend_from_slice(&chunk[..size])
-            }
-            Ok(_) => {
-                return Err(LauncherError::Protocol(format!(
-                    "{purpose}: output exceeded limit"
-                )));
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                poll(stdout.as_fd(), libc::POLLIN, deadline)?;
-            }
-            Err(error) => return Err(transport(error)),
-        }
-    }
-    loop {
-        let wait = remaining(deadline)?;
-        if let Some(status) = child.0.try_wait().map_err(transport)? {
-            return if status.success() {
-                Ok(output)
-            } else {
-                Err(provider(format!(
-                    "{purpose} exited with {status}; check the selected Xcode and simulator runtimes"
-                )))
-            };
-        }
-        std::thread::sleep(wait.min(Duration::from_millis(10)));
-    }
+    crate::process_io::output(command, timeout, 2 * 1024 * 1024, purpose)
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

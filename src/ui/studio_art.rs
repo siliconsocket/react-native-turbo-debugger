@@ -9,11 +9,11 @@ macro_rules! artwork {
     ($($name:literal),+ $(,)?) => {
         const ART: &[(&str, &[u8])] = &[$(
             (concat!("studio/", $name, ".svg"),
-             include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".svg"))),
+             include_bytes!(concat!("../../assets/studio/", $name, ".svg"))),
         )+];
     };
 }
-artwork!("mark", "layers", "devices", "sim", "refresh", "handset");
+artwork!("layers", "devices", "refresh", "phone");
 
 impl AssetSource for StudioAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {

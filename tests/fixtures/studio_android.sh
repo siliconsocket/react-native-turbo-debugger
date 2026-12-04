@@ -53,6 +53,9 @@ case "$tool" in
                 printf '[====] 100%% Computing updates...\rInstalled packages:\n'
                 printf 'Path | Version | Description | Location\n'
                 printf '%s | 1 | Google APIs ARM 64 v8a System Image | system-images/android-35/google_apis/arm64-v8a\n' "$installed"
+                if [ "$mode" = family-images ]; then
+                    printf 'system-images;android-35;google-tv;arm64-v8a | 1 | Google TV Image | system-images/android-35/google-tv/arm64-v8a\n'
+                fi
                 if [ -f "$HOME/downloaded" ]; then
                     printf '%s | 2 | Google Play ARM 64 v8a System Image | system-images/android-36/google_apis_playstore/arm64-v8a\n' "$download"
                 fi
@@ -82,6 +85,7 @@ case "$tool" in
             if [ "$mode" != profile-removed ]; then
                 printf '%s\n' '---------' 'id: 1 or "Nexus 10"' '    Name: Nexus 10' '    OEM : Google'
             fi
+            printf '%s\n' '---------' 'id: 2 or "tv_1080p"' '    Name: Android TV (1080p)' '    OEM : Google' '    Tag : android-tv'
         elif [ "$#" -eq 10 ] && [ "$1" = create ] && [ "$2" = avd ] &&
              [ "$3" = --name ] && [ "$4" = New_Pixel ] && [ "$5" = --package ] &&
              [ "$6" = "$installed" ] && [ "$7" = --device ] && [ "$8" = 'Nexus 10' ] &&
@@ -125,6 +129,9 @@ case "$tool" in
             '-s emulator-5554 emu kill')
                 case "$mode" in
                     kill-ko) printf 'KO: authentication required\n' ;;
+                    record-state)
+                        /bin/rm "$avds"/running/pid_*.ini
+                        printf 'OK: killing emulator, bye bye\n' ;;
                     *) printf 'OK: killing emulator, bye bye\n' ;;
                 esac ;;
             *) exit 2 ;;

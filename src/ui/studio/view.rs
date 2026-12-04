@@ -4,19 +4,16 @@ use gpui_component::input::Input;
 
 use crate::ui::studio_art::art;
 
-const MARK: &str = "studio/mark.svg";
 const LAYERS: &str = "studio/layers.svg";
 const DEVICES: &str = "studio/devices.svg";
-const SIM: &str = "studio/sim.svg";
 const REFRESH: &str = "studio/refresh.svg";
-const HANDSET: &str = "studio/handset.svg";
+const PHONE: &str = "studio/phone.svg";
 
 impl Page {
     fn label(self) -> &'static str {
         match self {
             Self::Virtual => "Virtual devices",
             Self::Images => "System images",
-            Self::Simulators => "iOS Simulator",
         }
     }
 
@@ -24,7 +21,6 @@ impl Page {
         match self {
             Self::Virtual => (DEVICES, "▣"),
             Self::Images => (LAYERS, "◇"),
-            Self::Simulators => (SIM, "▤"),
         }
     }
 }
@@ -59,22 +55,28 @@ fn control(
     cx: &Context<Debugger>,
     run: impl Fn(&mut Debugger, &mut Window, &mut Context<Debugger>) + 'static,
 ) -> Stateful<Div> {
+    let id = id.into();
     row()
-        .id(id.into())
+        .debug_selector(|| id.to_string())
+        .id(id)
         .flex_none()
         .h(px(33.))
         .px_3()
         .gap_2()
         .rounded(px(4.))
         .border_1()
-        .border_color(color(if selected { "accent" } else { "divider" }))
-        .bg(color(if selected { "canvas" } else { "surface" }))
-        .text_color(color(if selected {
+        .border_color(color(if selected && enabled {
             "accent"
-        } else if enabled {
-            "text"
         } else {
+            "divider"
+        }))
+        .bg(color(if selected { "canvas" } else { "surface" }))
+        .text_color(color(if !enabled {
             "secondary"
+        } else if selected {
+            "accent"
+        } else {
+            "text"
         }))
         .child(label)
         .when(enabled, |button| {
@@ -103,34 +105,32 @@ impl Debugger {
                 .pending
                 .as_ref()
                 .is_some_and(|op| op.resource() == resource);
-        let nav = [Page::Virtual, Page::Images, Page::Simulators]
-            .into_iter()
-            .map(|page| {
-                let active = page == self.studio.page;
-                let (path, glyph) = page.artwork();
-                let label = row()
-                    .gap_2()
-                    .child(art(
-                        path,
-                        glyph,
-                        17.,
-                        17.,
-                        if active { "accent" } else { "secondary" },
-                        cx,
-                    ))
-                    .child(page.label());
-                control(
-                    page.label(),
-                    label,
-                    active,
-                    !self.studio.modal_open(),
+        let nav = [Page::Virtual, Page::Images].into_iter().map(|page| {
+            let active = page == self.studio.page;
+            let (path, glyph) = page.artwork();
+            let label = row()
+                .gap_2()
+                .child(art(
+                    path,
+                    glyph,
+                    17.,
+                    17.,
+                    if active { "accent" } else { "secondary" },
                     cx,
-                    move |s, _, cx| {
-                        s.change_studio_page(page, cx);
-                    },
-                )
-                .when(!compact, |button| button.w_full().h(px(39.)))
-            });
+                ))
+                .child(page.label());
+            control(
+                page.label(),
+                label,
+                active,
+                !self.studio.modal_open(),
+                cx,
+                move |s, _, cx| {
+                    s.change_studio_page(page, cx);
+                },
+            )
+            .when(!compact, |button| button.w_full().h(px(39.)))
+        });
         let refresh = control(
             "studio-refresh",
             row()
@@ -146,10 +146,10 @@ impl Debugger {
             cx,
             |s, _, cx| s.studio_read(s.studio.resource(), cx),
         );
-        let brand = row()
+        let identity = row()
             .gap_2()
-            .child(art(MARK, "Y", 28., 28., "accent", cx))
-            .child(title("Yozumi", 21.));
+            .child(art(DEVICES, "▣", 23., 23., "accent", cx))
+            .child(title("Devices", 21.));
         let query = self.studio.search.read(cx).value();
         let workspace = col()
             .flex_1()
@@ -221,7 +221,7 @@ impl Debugger {
                         row()
                             .gap_2()
                             .p_2()
-                            .child(brand.pr_2())
+                            .child(identity.pr_2())
                             .children(nav)
                             .child(div().flex_1())
                             .child(refresh),
@@ -239,7 +239,7 @@ impl Debugger {
                         .border_r_1()
                         .p_3()
                         .gap_2()
-                        .child(brand.mt_2().mb_6())
+                        .child(identity.mt_2().mb_6())
                         .child(mono("WORKSPACE", "secondary"))
                         .children(nav)
                         .child(div().flex_1())
@@ -299,53 +299,72 @@ impl Debugger {
         let target = resource.target();
         let read = self.studio.reads.contains(&resource);
         let library = self.studio.library(target);
-        let mut top = col().gap_2().child(
-            row()
-                .gap_3()
-                .child(title(self.studio.page.label(), 38.))
-                .when_some(
-                    library
-                        .devices
-                        .as_ref()
-                        .and_then(|data| data.as_ref().ok())
-                        .filter(|_| self.studio.page == Page::Virtual),
-                    |row, devices| {
-                        row.child(mono(format!("{} devices", devices.len()), "secondary"))
-                    },
-                ),
-        );
-        match resource {
-            Resource::Devices(Target::Android) => {}
-            Resource::Devices(Target::Ios) => {
-                top = top.child(muted(
-                    "Start and stop iPhone and iPad simulators installed in Xcode.",
-                ));
-            }
-            Resource::Catalog(_) => {
-                top = top.child(row().gap_2().mt_2().children(
-                    [Target::Android, Target::Ios].into_iter().map(|tab| {
+        let interactive = !self.studio.modal_open();
+        let top = col()
+            .gap_2()
+            .child(
+                row()
+                    .gap_3()
+                    .child(title(self.studio.page.label(), 38.))
+                    .when_some(
+                        library
+                            .devices
+                            .as_ref()
+                            .and_then(|data| data.as_ref().ok())
+                            .filter(|_| self.studio.page == Page::Virtual),
+                        |row, inventory| {
+                            row.child(mono(
+                                format!("{} devices", inventory.devices.len()),
+                                "secondary",
+                            ))
+                        },
+                    ),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .mt_2()
+                    .children([Target::Android, Target::Ios].into_iter().map(|tab| {
                         control(
-                            format!("studio-catalog-{}", tab.label()),
+                            format!("studio-tab-{}", tab.label()),
                             tab.label(),
                             tab == target,
-                            !self.studio.modal_open(),
+                            interactive,
                             cx,
-                            move |s, _, cx| {
-                                s.studio.image_tab = tab;
-                                s.ensure_studio_read(cx);
-                            },
+                            move |s, _, cx| s.change_studio_tab(tab, cx),
                         )
+                    }))
+                    .child(div().flex_1())
+                    .when(self.studio.page == Page::Virtual, |row| {
+                        row.child(control(
+                            "studio-create",
+                            "Create device",
+                            true,
+                            interactive && self.studio.pending.is_none(),
+                            cx,
+                            move |s, window, cx| {
+                                s.open_studio_dialog(
+                                    Draft::Create(CreateDraft::new(target, None)),
+                                    window,
+                                    cx,
+                                )
+                            },
+                        ))
                     }),
-                ));
-            }
-        }
+            );
         let body = match resource {
             Resource::Devices(target) => match &library.devices {
                 None => studio_note("Checking inventory…", resource.label(), "secondary"),
                 Some(Err(error)) => {
                     studio_note("Could not read inventory", error.to_string(), "error")
                 }
-                Some(Ok(devices)) if devices.is_empty() => match target {
+                Some(Ok(inventory)) => col().gap_2()
+                    .children(inventory.warnings.iter().map(|warning| studio_note(
+                        "Some actions are unavailable", warning.clone(), "error"
+                    )))
+                    .child(if !inventory.devices.is_empty() {
+                        self.device_rows(target, &inventory.devices, query, width, cx)
+                    } else { match target {
                     Target::Android => studio_note(
                         "Your library is empty",
                         "Choose a system image to create your first device.",
@@ -357,15 +376,17 @@ impl Debugger {
                         false,
                         !self.studio.modal_open(),
                         cx,
-                        |s, _, cx| s.change_studio_page(Page::Images, cx),
+                        |s, _, cx| {
+                            s.studio.image_tab = Target::Android;
+                            s.change_studio_page(Page::Images, cx);
+                        },
                     )),
                     Target::Ios => studio_note(
                         "No local simulators",
                         "Install an iOS runtime in Xcode Settings, then add a simulator or refresh.",
                         "secondary",
                     ),
-                },
-                Some(Ok(devices)) => self.device_rows(target, devices, query, width, cx),
+                }}),
             },
             Resource::Catalog(target) => match &library.catalog {
                 None => studio_note("Checking available images…", resource.label(), "secondary"),
@@ -433,7 +454,7 @@ impl Debugger {
                     .child(div().w(px(82.))),
             );
         }
-        for device in visible {
+        for (index, device) in visible.into_iter().enumerate() {
             let id = &device.id;
             let pending = self.studio.pending.as_ref().filter(|op| {
                 op.target == target && matches!(&op.action, StudioAction::Start(item) | StudioAction::Stop(item) if item == id)
@@ -466,37 +487,43 @@ impl Debugger {
                     .w(px(if android { 82. } else { 146. }));
             if device.can_stop || (android && device.state == StudioDeviceState::Running) {
                 let device = device.clone();
-                actions = actions.child(control(
-                    format!("studio-{}-stop-{}", target.label(), id.0),
-                    "Stop",
-                    false,
-                    actions_enabled && self.studio.can_act(target, &stop),
-                    cx,
-                    move |s, window, cx| {
-                        s.open_studio_dialog(
-                            Draft::Stop {
-                                target,
-                                device: device.clone(),
-                            },
-                            window,
-                            cx,
-                        )
-                    },
-                ));
+                actions = actions.child(
+                    control(
+                        format!("studio-{}-stop-{}", target.label(), id.0),
+                        "Stop",
+                        false,
+                        actions_enabled && self.studio.can_act(target, &stop),
+                        cx,
+                        move |s, window, cx| {
+                            s.open_studio_dialog(
+                                Draft::Stop {
+                                    target,
+                                    device: device.clone(),
+                                },
+                                window,
+                                cx,
+                            )
+                        },
+                    )
+                    .debug_selector(|| format!("studio-{}-stop-row-{index}", target.label())),
+                );
             }
             if !android || !device.can_stop && device.state != StudioDeviceState::Running {
-                actions = actions.child(control(
-                    format!("studio-{}-start-{}", target.label(), id.0),
-                    if !android && device.state == StudioDeviceState::Running {
-                        "Open"
-                    } else {
-                        "Start"
-                    },
-                    android,
-                    actions_enabled && self.studio.can_act(target, &start),
-                    cx,
-                    move |s, window, cx| s.studio_perform(target, start.clone(), window, cx),
-                ));
+                actions = actions.child(
+                    control(
+                        format!("studio-{}-start-{}", target.label(), id.0),
+                        if !android && device.state == StudioDeviceState::Running {
+                            "Open"
+                        } else {
+                            "Start"
+                        },
+                        android,
+                        actions_enabled && self.studio.can_act(target, &start),
+                        cx,
+                        move |s, window, cx| s.studio_perform(target, start.clone(), window, cx),
+                    )
+                    .debug_selector(|| format!("studio-{}-start-row-{index}", target.label())),
+                );
             }
             let detail = match (inline_system, device.detail.is_empty()) {
                 (true, false) => format!("{} · {}", device.system, device.detail),
@@ -512,7 +539,7 @@ impl Debugger {
                     .border_color(color("divider"))
                     .child(if android {
                         art(
-                            HANDSET,
+                            PHONE,
                             "▯",
                             35.,
                             57.,
@@ -581,12 +608,7 @@ impl Debugger {
         for (index, item) in rows.drain(..).enumerate() {
             let modal = if item.installed && !item.profiles.is_empty() {
                 Some((
-                    Draft::Create {
-                        target,
-                        item: item.clone(),
-                        profile: 0,
-                        profiles_open: false,
-                    },
+                    Draft::Create(CreateDraft::new(target, Some(item.id.clone()))),
                     "Create device",
                 ))
             } else if !item.installed && item.can_download {
@@ -669,102 +691,12 @@ impl Debugger {
         let title_text;
         let submit;
         match draft {
-            Draft::Create {
-                target,
-                item,
-                profile,
-                profiles_open,
-            } => {
+            Draft::Create(draft) => {
                 title_text = "Create a virtual device";
                 submit = "Create device";
                 form = form
                     .child(title(title_text, 31.))
-                    .child(mono(item.title.clone(), "secondary"))
-                    .child(muted(if *target == Target::Android {
-                        "Device profile"
-                    } else {
-                        "Device model"
-                    }))
-                    .child(
-                        control(
-                            "studio-profiles",
-                            format!("{}  ⌄", item.profiles[*profile].name),
-                            *profiles_open,
-                            !pending,
-                            cx,
-                            |s, _, _| {
-                                if let Some(Draft::Create { profiles_open, .. }) =
-                                    &mut s.studio.dialog
-                                {
-                                    *profiles_open = !*profiles_open;
-                                }
-                            },
-                        )
-                        .w_full(),
-                    );
-                if *profiles_open {
-                    form = form.child(
-                        col()
-                            .id("studio-profile-options")
-                            .flex_none()
-                            .h(px((item.profiles.len() as f32 * 37. - 4.).min(164.)))
-                            .overflow_y_scroll()
-                            .gap_1()
-                            .children(item.profiles.iter().enumerate().map(|(index, option)| {
-                                control(
-                                    format!("studio-profile-{index}"),
-                                    option.name.clone(),
-                                    index == *profile,
-                                    !pending,
-                                    cx,
-                                    move |s, window, cx| {
-                                        if let Some(Draft::Create {
-                                            target,
-                                            item,
-                                            profile,
-                                            profiles_open,
-                                        }) = &mut s.studio.dialog
-                                        {
-                                            *profile = index;
-                                            *profiles_open = false;
-                                            if *target == Target::Ios {
-                                                let suggested = format!(
-                                                    "{} · {}",
-                                                    item.profiles[index].name, item.title
-                                                );
-                                                s.studio.name.update(cx, |input, cx| {
-                                                    input.set_value(suggested, window, cx)
-                                                });
-                                            }
-                                            s.studio
-                                                .name
-                                                .update(cx, |input, cx| input.focus(window, cx));
-                                        }
-                                    },
-                                )
-                                .w_full()
-                            })),
-                    );
-                }
-                form = form.child(muted("Device name")).child(
-                    row()
-                        .w_full()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(color("divider"))
-                        .child(
-                            Input::new(&self.studio.name)
-                                .appearance(false)
-                                .disabled(pending),
-                        ),
-                );
-                if self.studio.name.read(cx).value().trim().is_empty() {
-                    form = form.child(
-                        div()
-                            .text_color(color("accent"))
-                            .child("Enter a device name."),
-                    );
-                }
+                    .child(self.create_form(draft, pending, cx));
             }
             Draft::Download { item, .. } => {
                 title_text = "Install system image";
@@ -840,10 +772,141 @@ impl Debugger {
                 .child(form),
         )
     }
+
+    fn create_form(&self, draft: &CreateDraft, pending: bool, cx: &Context<Self>) -> Div {
+        let target = draft.target;
+        let android = target == Target::Android;
+        let catalog = self.studio.library(target).catalog.as_ref();
+        let reading = self.studio.reads.contains(&Resource::Catalog(target));
+        let images: Vec<_> = catalog
+            .and_then(|catalog| catalog.as_ref().ok())
+            .into_iter()
+            .flatten()
+            .filter(|item| item.installed && !item.profiles.is_empty())
+            .collect();
+        let image = images
+            .iter()
+            .copied()
+            .find(|image| Some(&image.id) == draft.image.as_ref());
+        let profiles = image.map_or(&[][..], |image| image.profiles.as_slice());
+        let profile = profiles
+            .iter()
+            .find(|profile| Some(&profile.id) == draft.profile.as_ref());
+        let form = col()
+            .gap_2()
+            .child(muted("Platform"))
+            .child(
+                row()
+                    .gap_2()
+                    .children([Target::Android, Target::Ios].into_iter().map(|tab| {
+                        control(
+                            format!("studio-create-{}", tab.label()),
+                            tab.label(),
+                            tab == target,
+                            !pending,
+                            cx,
+                            move |s, window, cx| s.change_create_platform(tab, window, cx),
+                        )
+                    })),
+            );
+        if reading {
+            return form.child(muted("Checking installed images and compatible devices…"));
+        }
+        if let Some(Err(error)) = catalog {
+            return form.child(div().text_color(color("error")).child(error.to_string()));
+        }
+        if images.is_empty() {
+            return form.child(muted(if android {
+                "No installed Android image with hardware profiles. Check System images and SDK Command-line Tools."
+            } else {
+                "No installed iOS runtime with compatible models. Check Xcode Settings → Components."
+            }));
+        }
+        let dropdown = |id, label: &str, options, available| {
+            control(
+                id,
+                text(format!("{label}  ⌄")),
+                draft.options == Some(options),
+                !pending && available,
+                cx,
+                move |s, _, _| {
+                    if let Some(Draft::Create(draft)) = &mut s.studio.dialog {
+                        draft.options = (draft.options != Some(options)).then_some(options);
+                    }
+                },
+            )
+            .w_full()
+        };
+        let menu = |id, count: usize| {
+            col()
+                .id(id)
+                .flex_none()
+                .h(px((count as f32 * 37. - 4.).clamp(33., 144.)))
+                .overflow_y_scroll()
+                .gap_1()
+        };
+        let name = self.studio.name.read(cx).value();
+        form.child(muted(if android { "System image" } else { "iOS runtime" }))
+            .child(dropdown("studio-images", image.map_or(if android { "Choose an installed image" } else { "Choose an installed runtime" }, |i| &i.title), Options::Images, true))
+            .when_some(image, |form, image| form.child(muted(image.detail.clone())))
+            .when(draft.options == Some(Options::Images), |form| {
+                form.child(menu("studio-image-options", images.len()).children(
+                    images.iter().map(|image| {
+                        let id = image.id.clone();
+                        control(
+                            format!("studio-create-image-{id}"),
+                            text(format!("{} · {}", image.title, image.detail)),
+                            Some(&id) == draft.image.as_ref(),
+                            !pending,
+                            cx,
+                            move |s, _, _| {
+                                if let Some(Draft::Create(draft)) = &mut s.studio.dialog {
+                                    draft.choose_image(id.clone());
+                                }
+                            },
+                        ).w_full()
+                    }),
+                ))
+            })
+            .child(muted(if android { "Hardware profile" } else { "Simulator model" }))
+            .child(dropdown("studio-profiles", profile.map_or("Choose a compatible option", |p| &p.name), Options::Profiles, image.is_some()))
+            .when(draft.options == Some(Options::Profiles) && !profiles.is_empty(), |form| {
+                form.child(menu("studio-profile-options", profiles.len()).children(
+                    profiles.iter().map(|option| {
+                        let id = option.id.clone();
+                        control(
+                            format!("studio-create-profile-{id}"),
+                            text(option.name.clone()),
+                            Some(&id) == draft.profile.as_ref(),
+                            !pending,
+                            cx,
+                            move |s, window, cx| {
+                                if let Some(Draft::Create(draft)) = &mut s.studio.dialog {
+                                    draft.profile = Some(id.clone());
+                                    draft.options = None;
+                                    s.studio.name.update(cx, |input, cx| input.focus(window, cx));
+                                }
+                            },
+                        ).w_full()
+                    }),
+                ))
+            })
+            .child(muted("Device name"))
+            .child(row().w_full().rounded(px(4.)).border_1().border_color(color("divider"))
+                .child(Input::new(&self.studio.name).appearance(false).disabled(pending)))
+            .when(!valid_device_name(&target.platform(), &name), |form| {
+                form.child(muted(if android {
+                    "Use up to 80 letters, digits, dots, underscores or hyphens. Start with a letter or digit."
+                } else {
+                    "Enter up to 100 bytes without surrounding spaces, a leading dash or path separators."
+                }))
+            })
+    }
 }
 
 fn studio_note(label: &str, detail: impl Into<String>, tone: &str) -> Div {
     frame()
+        .debug_selector(|| label.to_owned())
         .p_4()
         .gap_2()
         .items_start()
