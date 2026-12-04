@@ -86,6 +86,15 @@ impl Fixture {
         fs::write(self.root.join(name), []).unwrap();
     }
 
+    pub(crate) fn shut_down_booted_simulator(&self) {
+        self.change_inventory(|snapshot| {
+            let device = &mut snapshot["devices"][IOS][0];
+            assert_eq!(device["udid"], BOOTED);
+            assert_eq!(device["state"], "Booted");
+            device["state"] = json!("Shutdown");
+        });
+    }
+
     fn change_inventory(&self, change: impl FnOnce(&mut Value)) {
         let mut snapshot = serde_json::from_str(SOURCE).unwrap();
         change(&mut snapshot);

@@ -84,6 +84,22 @@ impl IosStudioProvider {
         }
     }
 
+    fn open(&self, id: &DeviceId) -> Result<String, LauncherError> {
+        if !is_uuid(&id.0) {
+            return Err(provider("Invalid iOS simulator UUID"));
+        }
+        let context = self.xcode.context()?;
+        let snapshot = self.xcode.snapshot(context)?;
+        if self.current_device(&snapshot, id)?.state != "Booted" {
+            return Err(provider(
+                "The selected simulator is not booted in this Xcode; refresh Devices",
+            ));
+        }
+        let simulator = self.xcode.simulator_app(context)?;
+        self.xcode.open(context, &simulator, id)?;
+        Ok("Simulator window requested for the selected device".into())
+    }
+
     fn stop(&self, id: &DeviceId) -> Result<String, LauncherError> {
         if !is_uuid(&id.0) {
             return Err(provider("Invalid iOS simulator UUID"));
@@ -226,6 +242,7 @@ impl StudioProvider for IosStudioProvider {
             .map_err(|_| provider("Another iOS action is in progress; refresh devices"))?;
         match action {
             StudioAction::Start(id) => self.start(id),
+            StudioAction::Open(id) => self.open(id),
             StudioAction::Stop(id) => self.stop(id),
             StudioAction::Create {
                 image,

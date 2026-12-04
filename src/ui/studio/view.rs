@@ -1,5 +1,4 @@
 use super::*;
-use crate::studio::StudioDeviceState;
 use gpui_component::input::Input;
 
 use crate::ui::studio_art::art;
@@ -456,18 +455,19 @@ impl Debugger {
         }
         for (index, device) in visible.into_iter().enumerate() {
             let id = &device.id;
-            let pending = self.studio.pending.as_ref().filter(|op| {
-                op.target == target && matches!(&op.action, StudioAction::Start(item) | StudioAction::Stop(item) if item == id)
-            });
-            let (status, tone) = if let Some(op) = pending {
-                (
-                    if matches!(op.action, StudioAction::Start(_)) {
-                        "Starting…"
-                    } else {
-                        "Stopping…"
-                    },
-                    "accent",
-                )
+            let pending = self
+                .studio
+                .pending
+                .as_ref()
+                .filter(|op| op.target == target)
+                .and_then(|op| match &op.action {
+                    StudioAction::Start(item) if item == id => Some("Starting…"),
+                    StudioAction::Open(item) if item == id => Some("Opening…"),
+                    StudioAction::Stop(item) if item == id => Some("Stopping…"),
+                    _ => None,
+                });
+            let (status, tone) = if let Some(status) = pending {
+                (status, "accent")
             } else {
                 match device.state {
                     StudioDeviceState::Running => ("● Running", "string"),
@@ -477,7 +477,6 @@ impl Debugger {
                 }
             };
             let actions_enabled = !self.studio.modal_open();
-            let start = StudioAction::Start(id.clone());
             let stop = StudioAction::Stop(id.clone());
             let mut actions =
                 row()
@@ -509,20 +508,22 @@ impl Debugger {
                 );
             }
             if !android || !device.can_stop && device.state != StudioDeviceState::Running {
+                let (key, label, action) = if !android && device.state == StudioDeviceState::Running
+                {
+                    ("open", "Open", StudioAction::Open(id.clone()))
+                } else {
+                    ("start", "Start", StudioAction::Start(id.clone()))
+                };
                 actions = actions.child(
                     control(
-                        format!("studio-{}-start-{}", target.label(), id.0),
-                        if !android && device.state == StudioDeviceState::Running {
-                            "Open"
-                        } else {
-                            "Start"
-                        },
+                        format!("studio-{}-{key}-{}", target.label(), id.0),
+                        label,
                         android,
-                        actions_enabled && self.studio.can_act(target, &start),
+                        actions_enabled && self.studio.can_act(target, &action),
                         cx,
-                        move |s, window, cx| s.studio_perform(target, start.clone(), window, cx),
+                        move |s, window, cx| s.studio_perform(target, action.clone(), window, cx),
                     )
-                    .debug_selector(|| format!("studio-{}-start-row-{index}", target.label())),
+                    .debug_selector(|| format!("studio-{}-{key}-row-{index}", target.label())),
                 );
             }
             let detail = match (inline_system, device.detail.is_empty()) {
