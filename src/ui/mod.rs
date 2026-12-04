@@ -23,19 +23,43 @@ enum Panel {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum StateKey {
+enum KeyAction {
+    RestorePanel,
+    Navigate { state: bool },
+    SetNative(bool),
+    ToggleDrawer,
     Move(isize),
     CloseDrawer,
 }
 
-fn state_key(state_view: bool, devices_view: bool, key: &str) -> Option<StateKey> {
-    if !state_view || devices_view {
+fn key_action(
+    state_view: bool,
+    devices_view: bool,
+    maximized: bool,
+    platform_modifier: bool,
+    key: &str,
+) -> Option<KeyAction> {
+    if key == "escape" && maximized {
+        return Some(KeyAction::RestorePanel);
+    }
+    let state_visible = state_view && !devices_view;
+    if platform_modifier {
+        return match key {
+            "1" => Some(KeyAction::Navigate { state: false }),
+            "2" => Some(KeyAction::Navigate { state: true }),
+            "j" => Some(KeyAction::SetNative(false)),
+            "n" => Some(KeyAction::SetNative(true)),
+            "d" if state_visible => Some(KeyAction::ToggleDrawer),
+            _ => None,
+        };
+    }
+    if !state_visible {
         return None;
     }
     match key {
-        "up" => Some(StateKey::Move(-1)),
-        "down" => Some(StateKey::Move(1)),
-        "escape" => Some(StateKey::CloseDrawer),
+        "up" => Some(KeyAction::Move(-1)),
+        "down" => Some(KeyAction::Move(1)),
+        "escape" => Some(KeyAction::CloseDrawer),
         _ => None,
     }
 }
@@ -401,25 +425,20 @@ impl Render for Debugger {
             .text_color(color("text"))
             .bg(rgb(0x131617))
             .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && s.maximized.take().is_some() {
-                    cx.notify();
-                    return;
-                }
-                if event.keystroke.modifiers.platform {
-                    match event.keystroke.key.as_str() {
-                        "1" => s.navigate(false),
-                        "2" => s.navigate(true),
-                        "j" => s.native = false,
-                        "n" => s.native = true,
-                        "d" => s.drawer = !s.drawer,
-                        _ => return,
-                    }
-                } else {
-                    match state_key(s.state_view, s.devices_view, &event.keystroke.key) {
-                        Some(StateKey::Move(delta)) => s.move_selection(delta),
-                        Some(StateKey::CloseDrawer) => s.drawer = false,
-                        None => return,
-                    }
+                match key_action(
+                    s.state_view,
+                    s.devices_view,
+                    s.maximized.is_some(),
+                    event.keystroke.modifiers.platform,
+                    &event.keystroke.key,
+                ) {
+                    Some(KeyAction::RestorePanel) => s.maximized = None,
+                    Some(KeyAction::Navigate { state }) => s.navigate(state),
+                    Some(KeyAction::SetNative(native)) => s.native = native,
+                    Some(KeyAction::ToggleDrawer) => s.drawer = !s.drawer,
+                    Some(KeyAction::Move(delta)) => s.move_selection(delta),
+                    Some(KeyAction::CloseDrawer) => s.drawer = false,
+                    None => return,
                 }
                 cx.notify()
             }))
@@ -437,19 +456,80 @@ impl Render for Debugger {
 
 #[cfg(test)]
 mod navigation_tests {
-    use super::{StateKey, state_key};
+    use super::{KeyAction, key_action};
+
+    fn assert_keys(
+        state_view: bool,
+        devices_view: bool,
+        cases: &[(bool, &str, Option<KeyAction>)],
+    ) {
+        for (platform, key, expected) in cases {
+            assert_eq!(
+                &key_action(state_view, devices_view, false, *platform, key),
+                expected,
+                "{key}: platform={platform}, state_view={state_view}, devices_view={devices_view}"
+            );
+        }
+    }
 
     #[test]
-    fn devices_do_not_route_keys_to_hidden_state_investigation() {
-        for key in ["up", "down", "escape"] {
-            assert_eq!(state_key(true, true, key), None, "{key} while on Devices");
-            assert_eq!(state_key(false, false, key), None, "{key} on Console");
-        }
-        assert_eq!(state_key(true, false, "up"), Some(StateKey::Move(-1)));
-        assert_eq!(state_key(true, false, "down"), Some(StateKey::Move(1)));
-        assert_eq!(
-            state_key(true, false, "escape"),
-            Some(StateKey::CloseDrawer)
+    fn state_routes_drawer_and_selection_shortcuts() {
+        assert_keys(
+            true,
+            false,
+            &[
+                (true, "d", Some(KeyAction::ToggleDrawer)),
+                (false, "d", None),
+                (false, "up", Some(KeyAction::Move(-1))),
+                (false, "down", Some(KeyAction::Move(1))),
+                (false, "escape", Some(KeyAction::CloseDrawer)),
+            ],
         );
+    }
+
+    #[test]
+    fn console_does_not_route_shortcuts_to_hidden_state() {
+        assert_keys(
+            false,
+            false,
+            &[
+                (true, "d", None),
+                (false, "d", None),
+                (false, "up", None),
+                (false, "down", None),
+                (false, "escape", None),
+            ],
+        );
+    }
+
+    #[test]
+    fn devices_over_state_keep_navigation_but_not_hidden_state_shortcuts() {
+        assert_keys(
+            true,
+            true,
+            &[
+                (true, "d", None),
+                (false, "d", None),
+                (false, "up", None),
+                (false, "down", None),
+                (false, "escape", None),
+                (true, "1", Some(KeyAction::Navigate { state: false })),
+                (true, "2", Some(KeyAction::Navigate { state: true })),
+                (true, "j", Some(KeyAction::SetNative(false))),
+                (true, "n", Some(KeyAction::SetNative(true))),
+            ],
+        );
+    }
+
+    #[test]
+    fn maximized_escape_restores_before_any_view_specific_action() {
+        for (state_view, devices_view) in [(true, false), (false, false), (true, true)] {
+            for platform in [false, true] {
+                assert_eq!(
+                    key_action(state_view, devices_view, true, platform, "escape"),
+                    Some(KeyAction::RestorePanel)
+                );
+            }
+        }
     }
 }
