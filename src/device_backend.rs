@@ -1,0 +1,186 @@
+//! Combined inventory: Android SDK AVDs and Yozumi iOS simulators.
+use crate::launcher::{
+    Device, DeviceId, Inventory, LaunchAck, LauncherBackend, LauncherError, Platform,
+};
+use crate::yozumi::YozumiBackend;
+use std::os::unix::fs::PermissionsExt;
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+pub struct DeviceBackend {
+    pub(crate) emulator: Result<PathBuf, String>,
+    pub(crate) ios: Result<Option<YozumiBackend>, LauncherError>,
+}
+
+impl DeviceBackend {
+    pub fn from_env() -> Self {
+        Self {
+            emulator: find_emulator(),
+            ios: YozumiBackend::from_env(),
+        }
+    }
+
+    fn android_inventory(&self) -> Result<Vec<Device>, LauncherError> {
+        let path = self
+            .emulator
+            .as_ref()
+            .map_err(|e| LauncherError::InvalidConfiguration(e.clone()))?;
+        let output = Command::new(path)
+            .arg("-list-avds")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| LauncherError::Transport(e.to_string()))?;
+        if !output.status.success() {
+            return Err(LauncherError::Provider(
+                "Android emulator could not list AVDs".into(),
+            ));
+        }
+        let text = std::str::from_utf8(&output.stdout)
+            .map_err(|_| LauncherError::Protocol("invalid AVD inventory".into()))?;
+        let mut devices = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for name in text.lines() {
+            // AVD names are also command arguments. Reject options, paths and ambiguous rows.
+            if name.is_empty()
+                || name.len() > 255
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                || name.starts_with('-')
+                || !seen.insert(name)
+            {
+                return Err(LauncherError::Protocol(
+                    "invalid or duplicate AVD name".into(),
+                ));
+            }
+            devices.push(Device {
+                id: DeviceId(format!("android:{name}")),
+                platform: Platform::Android,
+                name: name.into(),
+                version: "SDK AVD".into(),
+                state: None,
+            });
+        }
+        Ok(devices)
+    }
+}
+
+fn executable(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+fn find_emulator() -> Result<PathBuf, String> {
+    // SDK roots take precedence. PATH entries must be absolute; never execute a shell.
+    let mut candidates = Vec::new();
+    for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(root) = env::var_os(key) {
+            candidates.push(PathBuf::from(root).join("emulator/emulator"));
+        }
+    }
+    if let Some(paths) = env::var_os("PATH") {
+        candidates.extend(
+            env::split_paths(&paths)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join("emulator")),
+        );
+    }
+    candidates
+        .into_iter()
+        .find(|p| executable(p))
+        .ok_or_else(|| {
+            "Android SDK emulator not found; set ANDROID_HOME or ANDROID_SDK_ROOT".into()
+        })
+}
+
+impl LauncherBackend for DeviceBackend {
+    fn list_devices(&self) -> Result<Inventory, LauncherError> {
+        let mut result = Inventory {
+            devices: vec![],
+            warnings: vec![],
+        };
+        match self.android_inventory() {
+            Ok(devices) => result.devices.extend(devices),
+            Err(e) => result.warnings.push(format!("Android: {e}")),
+        }
+        match &self.ios {
+            Ok(Some(ios)) => match ios.list_devices() {
+                Ok(inventory) => {
+                    result.warnings.extend(inventory.warnings);
+                    result.devices.extend(
+                        inventory
+                            .devices
+                            .into_iter()
+                            .filter(|d| d.platform == Platform::Ios)
+                            .map(|mut d| {
+                                d.id.0 = format!("ios:{}", d.id.0);
+                                d
+                            }),
+                    );
+                }
+                Err(e) => result.warnings.push(format!("iOS: {e}")),
+            },
+            Ok(None) => result
+                .warnings
+                .push("iOS: set RNTD_YOZUMI_BIN to enable simulators".into()),
+            Err(e) => result.warnings.push(format!("iOS: {e}")),
+        }
+        Ok(result)
+    }
+    fn start_device(&self, id: &DeviceId) -> Result<LaunchAck, LauncherError> {
+        if let Some(name) = id.0.strip_prefix("android:") {
+            if !self.android_inventory()?.iter().any(|d| d.id == *id) {
+                return Err(LauncherError::Provider(
+                    "The selected AVD is no longer listed".into(),
+                ));
+            }
+            let path = self
+                .emulator
+                .as_ref()
+                .map_err(|e| LauncherError::InvalidConfiguration(e.clone()))?;
+            let mut child = Command::new(path)
+                .args(["-avd", name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| LauncherError::Transport(e.to_string()))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(LaunchAck {
+                id: id.clone(),
+                message: "Android emulator launch requested; check its boot status".into(),
+            })
+        } else if let Some(raw) = id.0.strip_prefix("ios:") {
+            let ios = self
+                .ios
+                .as_ref()
+                .map_err(Clone::clone)?
+                .as_ref()
+                .ok_or(LauncherError::Unconfigured)?;
+            // Membership must be iOS, not merely any Yozumi device.
+            if !ios
+                .list_devices()?
+                .devices
+                .iter()
+                .any(|d| d.platform == Platform::Ios && d.id.0 == raw)
+            {
+                return Err(LauncherError::Provider(
+                    "The selected iOS simulator is no longer listed".into(),
+                ));
+            }
+            let ack = ios.start_ios(&DeviceId(raw.into()))?;
+            Ok(LaunchAck {
+                id: id.clone(),
+                message: ack.message,
+            })
+        } else {
+            Err(LauncherError::Provider("Unknown device provider".into()))
+        }
+    }
+}
