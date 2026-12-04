@@ -6,9 +6,78 @@ use crate::yozumi::YozumiBackend;
 use std::os::unix::fs::PermissionsExt;
 use std::{
     env,
+    io::{self, Read},
+    os::fd::AsFd,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
+
+const ANDROID_INVENTORY_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_INVENTORY_BYTES: usize = 256 * 1024;
+
+// Always reap the direct inventory child, including on timeout or malformed output.
+struct InventoryChild(Child);
+
+impl Drop for InventoryChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn android_output(path: &Path) -> Result<Vec<u8>, LauncherError> {
+    let deadline = Instant::now() + ANDROID_INVENTORY_TIMEOUT;
+    let mut child = InventoryChild(
+        Command::new(path)
+            .arg("-list-avds")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| LauncherError::Transport(e.to_string()))?,
+    );
+    let mut stdout = child.0.stdout.take().expect("piped stdout");
+    crate::yozumi::nonblocking(stdout.as_fd())?;
+    let mut output = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        crate::yozumi::remaining(deadline)?;
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if output.len() + n > MAX_INVENTORY_BYTES {
+                    return Err(LauncherError::Protocol("AVD inventory too large".into()));
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                crate::yozumi::poll(stdout.as_fd(), libc::POLLIN, deadline)?;
+            }
+            Err(e) => return Err(LauncherError::Transport(e.to_string())),
+        }
+    }
+    loop {
+        if let Some(status) = child
+            .0
+            .try_wait()
+            .map_err(|e| LauncherError::Transport(e.to_string()))?
+        {
+            return if status.success() {
+                Ok(output)
+            } else {
+                Err(LauncherError::Provider(
+                    "Android emulator could not list AVDs".into(),
+                ))
+            };
+        }
+        let remaining = crate::yozumi::remaining(deadline)?;
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
 
 pub struct DeviceBackend {
     pub(crate) emulator: Result<PathBuf, String>,
@@ -28,17 +97,8 @@ impl DeviceBackend {
             .emulator
             .as_ref()
             .map_err(|e| LauncherError::InvalidConfiguration(e.clone()))?;
-        let output = Command::new(path)
-            .arg("-list-avds")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| LauncherError::Transport(e.to_string()))?;
-        if !output.status.success() {
-            return Err(LauncherError::Provider(
-                "Android emulator could not list AVDs".into(),
-            ));
-        }
-        let text = std::str::from_utf8(&output.stdout)
+        let output = android_output(path)?;
+        let text = std::str::from_utf8(&output)
             .map_err(|_| LauncherError::Protocol("invalid AVD inventory".into()))?;
         let mut devices = Vec::new();
         let mut seen = std::collections::HashSet::new();
