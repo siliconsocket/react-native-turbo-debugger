@@ -168,7 +168,7 @@ impl LauncherBackend for DeviceBackend {
             Err(e) => result.warnings.push(format!("Android: {e}")),
         }
         match &self.ios {
-            Ok(Some(ios)) => match ios.list_devices() {
+            Ok(Some(ios)) => match ios.list_ios() {
                 Ok(inventory) => {
                     result.warnings.extend(inventory.warnings);
                     result.devices.extend(
@@ -225,7 +225,7 @@ impl LauncherBackend for DeviceBackend {
                 .ok_or(LauncherError::Unconfigured)?;
             // Membership must be iOS, not merely any Yozumi device.
             if !ios
-                .list_devices()?
+                .list_ios()?
                 .devices
                 .iter()
                 .any(|d| d.platform == Platform::Ios && d.id.0 == raw)
