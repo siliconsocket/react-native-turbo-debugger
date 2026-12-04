@@ -2,6 +2,8 @@ use gpui::*;
 use gpui_component::{Root, Theme, ThemeMode};
 use react_native_turbo_debugger::ui::Debugger;
 use std::borrow::Cow;
+#[cfg(unix)]
+use std::sync::Arc;
 
 fn main() {
     Application::new().run(|cx| {
@@ -35,6 +37,17 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
+                #[cfg(unix)]
+                let view = cx.new(|cx| {
+                    Debugger::with_launcher(
+                        window,
+                        cx,
+                        Some(Arc::new(
+                            react_native_turbo_debugger::device_backend::DeviceBackend::from_env(),
+                        )),
+                    )
+                });
+                #[cfg(not(unix))]
                 let view = cx.new(|cx| Debugger::new(window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             },

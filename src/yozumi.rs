@@ -103,6 +103,10 @@ impl YozumiBackend {
         Ok(child)
     }
 
+    pub(crate) fn start_ios(&self, id: &DeviceId) -> Result<LaunchAck, LauncherError> {
+        self.start_checked(id, Some(Platform::Ios))
+    }
+
     fn inventory(&self, child: &mut Mcp) -> Result<Inventory, LauncherError> {
         let text = child.call_tool(2, "list_devices", json!({}), self.timeouts.list)?;
         parse_inventory(&text)
@@ -115,18 +119,25 @@ impl LauncherBackend for YozumiBackend {
     }
 
     fn start_device(&self, id: &DeviceId) -> Result<LaunchAck, LauncherError> {
+        self.start_checked(id, None)
+    }
+}
+
+impl YozumiBackend {
+    fn start_checked(
+        &self,
+        id: &DeviceId,
+        platform: Option<Platform>,
+    ) -> Result<LaunchAck, LauncherError> {
         if !valid_id(&id.0) {
             return Err(LauncherError::Provider("Invalid Yozumi device ID".into()));
         }
         // Refresh inside this session; never launch by display name, list
         // index, a partial match, or an ambiguous provider response.
         let mut child = self.connect()?;
-        if !self
-            .inventory(&mut child)?
-            .devices
-            .iter()
-            .any(|device| device.id == *id)
-        {
+        if !self.inventory(&mut child)?.devices.iter().any(|device| {
+            device.id == *id && platform.as_ref().is_none_or(|p| &device.platform == p)
+        }) {
             return Err(LauncherError::Provider(
                 "The selected Yozumi device is no longer listed".into(),
             ));
@@ -526,6 +537,59 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.dir).unwrap();
         }
+    }
+
+    #[test]
+    fn combined_routes_only_exact_provider_members() {
+        use crate::device_backend::DeviceBackend;
+        let fixture = Fixture::new("happy");
+        let emulator = fixture.dir.join("emulator");
+        let calls = fixture.dir.join("android-calls");
+        fs::write(&emulator, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = '-list-avds' ]; then printf 'sdk_phone\\n'; fi\n", calls.display())).unwrap();
+        fs::set_permissions(&emulator, fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = DeviceBackend {
+            emulator: Ok(emulator),
+            ios: Ok(Some(fixture.backend())),
+        };
+        let list = backend.list_devices().unwrap();
+        assert_eq!(
+            list.devices
+                .iter()
+                .map(|d| d.id.0.as_str())
+                .collect::<Vec<_>>(),
+            ["android:sdk_phone", "ios:ios-uuid"]
+        );
+        assert!(
+            backend
+                .start_device(&DeviceId("android:android-id".into()))
+                .is_err()
+        );
+        assert!(
+            backend
+                .start_device(&DeviceId("ios:android-id".into()))
+                .is_err()
+        );
+        assert!(backend.start_device(&DeviceId("sdk_phone".into())).is_err());
+        let android = DeviceId("android:sdk_phone".into());
+        assert_eq!(backend.start_device(&android).unwrap().id, android);
+        let mut recorded = String::new();
+        for _ in 0..100 {
+            recorded = fs::read_to_string(&calls).unwrap();
+            if recorded.lines().any(|line| line == "-avd sdk_phone") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(recorded.lines().any(|line| line == "-avd sdk_phone"));
+        let id = DeviceId("ios:ios-uuid".into());
+        assert_eq!(backend.start_device(&id).unwrap().id, id);
+        let calls = fixture.calls();
+        let starts: Vec<_> = calls
+            .iter()
+            .filter(|c| c["params"]["name"] == "start_device")
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0]["params"]["arguments"]["id"], "ios-uuid");
     }
 
     #[test]

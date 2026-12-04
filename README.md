@@ -18,24 +18,17 @@ Install the debug package from a local npm tarball, configure the app's Debug bu
 
 To reproduce the four iOS and Android cases and verify that Release builds exclude the collector, follow the [network and state test runbook](docs/NETWORK_TEST_RUNBOOK.md).
 
-### Start an existing device with Yozumi (optional)
+### Start an existing device (optional)
 
-Install Yozumi on macOS and make sure it can already list the Android emulator or iOS simulator you want to use. The target must have its system image or simulator runtime installed. Point the debugger at the executable **inside** the app bundle, using an absolute path:
+The Devices panel lists existing Android Studio SDK AVDs and, optionally, Xcode simulators through Yozumi. Install the Android SDK emulator and set `ANDROID_HOME` or `ANDROID_SDK_ROOT` to the SDK root (or put its `emulator` directory on `PATH`). The emulator uses its normal AVD lookup; if the debugger runs with a different HOME, set `ANDROID_AVD_HOME` to the existing AVD directory. No devices are created. Android never uses Yozumi's Android inventory.
+
+For iOS, install Yozumi and set `RNTD_YOZUMI_BIN` to its absolute executable path, for example:
 
 ```sh
-# If Yozumi is installed in /Applications; adjust the path if needed.
 RNTD_YOZUMI_BIN="/Applications/Yozumi.app/Contents/MacOS/Yozumi" cargo run --locked
 ```
 
-Open **Devices** to list existing targets and use **Start** on the target you want. This starts a device, not your React Native app, and does not enable live capture. Leave `RNTD_YOZUMI_BIN` unset to run without the integration. If listing or startup times out, refresh the list and check the target's state in Yozumi before retrying. See [launcher validation](docs/HANDOFF.md#validate-the-yozumi-launcher) for how to verify the exact device.
-
-## Inspect the demo
-
-- **Expand** fills the workspace with the selected panel. **Restore** or **Esc** returns to the split layout, keeping the current selection and filters.
-- **Console** shows requests, the selected state diff, independent JS and native log streams, and a timeline. Click a request to inspect its response and correlated logs. Click the level label to cycle the filter, type to narrow a stream, or expand an entry to inspect its arguments.
-- **State** shows state history, source switches, Diff, Next, Previous and Raw views, event details and related logs. Use the arrow keys to change actions. Related events require a matching correlation ID within the session. JSON snapshots, response bodies, and log arguments use Monokai-inspired syntax highlighting.
-- **+ Demo event** appends a deterministic Zustand update. **Pause** or a click on the time ruler pins the inspection cursor. Add another event, then **Resume** to see it. **Stop** ends capture for the current run and preserves inspection.
-- **⌘1 / ⌘2** switches between Console and State. In compact windows, **⌘J / ⌘N** selects the JS or native channel and **⌘D** toggles the State details drawer. Tab moves focus between controls.
+Open **Devices**, select an existing target and choose **Start**. Each platform can work independently; configuration and inventory warnings appear in the panel. This requests a device start, not application launch or live capture. See [launcher validation](docs/HANDOFF.md#validate-the-device-launcher) for verification and timeout caveats.
 
 ### Demo scenarios
 

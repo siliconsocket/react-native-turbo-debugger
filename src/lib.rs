@@ -1,5 +1,7 @@
 pub mod app;
 pub mod bridge;
+#[cfg(unix)]
+pub mod device_backend;
 pub mod launcher;
 pub mod mock;
 pub mod session;
