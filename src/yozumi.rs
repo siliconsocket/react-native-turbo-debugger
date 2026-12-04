@@ -1,0 +1,650 @@
+//! Opt-in local Yozumi MCP client. A `start_device` timeout does not imply
+//! that the device failed to start: only the MCP child is stopped.
+
+use crate::launcher::{
+    Device, DeviceId, Inventory, LaunchAck, LauncherBackend, LauncherError, Platform,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    env,
+    ffi::OsString,
+    io::{self, BufRead, BufReader, Write},
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd},
+        unix::fs::PermissionsExt,
+    },
+    path::PathBuf,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const PROTOCOL: &str = "2025-11-25";
+const MAX_FRAME: usize = 256 * 1024;
+const MAX_ID: usize = 256;
+const MAX_LABEL: usize = 1024;
+
+struct Timeouts {
+    initialize: Duration,
+    list: Duration,
+    start: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            initialize: Duration::from_secs(5),
+            list: Duration::from_secs(20),
+            // The provider itself allows five minutes for Android startup.
+            start: Duration::from_secs(330),
+        }
+    }
+}
+
+pub struct YozumiBackend {
+    executable: PathBuf,
+    timeouts: Timeouts,
+}
+
+impl YozumiBackend {
+    /// A missing variable disables the launcher. An empty, relative, or
+    /// non-executable path is an error, never a request to search `$PATH`.
+    pub fn from_env() -> Result<Option<Self>, LauncherError> {
+        Self::from_config(env::var_os("RNTD_YOZUMI_BIN"))
+    }
+
+    fn from_config(executable: Option<OsString>) -> Result<Option<Self>, LauncherError> {
+        let Some(executable) = executable.map(PathBuf::from) else {
+            return Ok(None);
+        };
+        if !executable.is_absolute() {
+            return Err(LauncherError::InvalidConfiguration(
+                "RNTD_YOZUMI_BIN must be an absolute executable path".into(),
+            ));
+        }
+        if !executable
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        {
+            return Err(LauncherError::InvalidConfiguration(
+                "RNTD_YOZUMI_BIN must refer to an executable file".into(),
+            ));
+        }
+        Ok(Some(Self {
+            executable,
+            timeouts: Timeouts::default(),
+        }))
+    }
+
+    fn connect(&self) -> Result<Mcp, LauncherError> {
+        let mut child = Mcp::spawn(&self.executable)?;
+        let deadline = Instant::now() + self.timeouts.initialize;
+        let response = child.request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL,
+                "capabilities": {},
+                "clientInfo": {"name":"react-native-turbo-debugger", "version":env!("CARGO_PKG_VERSION")}
+            }),
+            deadline,
+        )?;
+        if response["protocolVersion"] != PROTOCOL
+            || !response["capabilities"]["tools"].is_object()
+            || response["serverInfo"]["name"] != "yozumi"
+        {
+            return Err(protocol("unexpected MCP initialize result"));
+        }
+        child.send(
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            deadline,
+        )?;
+        Ok(child)
+    }
+
+    fn inventory(&self, child: &mut Mcp) -> Result<Inventory, LauncherError> {
+        let text = child.call_tool(2, "list_devices", json!({}), self.timeouts.list)?;
+        parse_inventory(&text)
+    }
+}
+
+impl LauncherBackend for YozumiBackend {
+    fn list_devices(&self) -> Result<Inventory, LauncherError> {
+        self.inventory(&mut self.connect()?)
+    }
+
+    fn start_device(&self, id: &DeviceId) -> Result<LaunchAck, LauncherError> {
+        if !valid_id(&id.0) {
+            return Err(LauncherError::Provider("Invalid Yozumi device ID".into()));
+        }
+        // Refresh inside this session; never launch by display name, list
+        // index, a partial match, or an ambiguous provider response.
+        let mut child = self.connect()?;
+        if !self
+            .inventory(&mut child)?
+            .devices
+            .iter()
+            .any(|device| device.id == *id)
+        {
+            return Err(LauncherError::Provider(
+                "The selected Yozumi device is no longer listed".into(),
+            ));
+        }
+        let text = child.call_tool(3, "start_device", json!({"id": id.0}), self.timeouts.start)?;
+        let ack: WireAck =
+            serde_json::from_str(&text).map_err(|_| protocol("invalid start result"))?;
+        if ack.id != id.0 || ack.message.trim().is_empty() {
+            return Err(protocol("start result did not acknowledge the selected ID"));
+        }
+        Ok(LaunchAck {
+            id: id.clone(),
+            message: display_text(&ack.message),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct WireInventory {
+    devices: Vec<WireDevice>,
+    warnings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct WireDevice {
+    id: String,
+    name: String,
+    platform: WirePlatform,
+    version: Value,
+    state: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WirePlatform {
+    Android,
+    Ios,
+}
+
+#[derive(Deserialize)]
+struct WireAck {
+    id: String,
+    message: String,
+}
+
+fn parse_inventory(text: &str) -> Result<Inventory, LauncherError> {
+    let wire: WireInventory =
+        serde_json::from_str(text).map_err(|_| protocol("invalid device inventory"))?;
+    let mut seen = HashSet::new();
+    let mut devices = Vec::with_capacity(wire.devices.len());
+    for row in &wire.devices {
+        if !valid_id(&row.id)
+            || !seen.insert(row.id.as_str())
+            || !valid_label(&row.name)
+            || row
+                .state
+                .as_deref()
+                .is_some_and(|state| !valid_label(state))
+        {
+            return Err(protocol("invalid or duplicate device inventory entry"));
+        }
+        let (platform, version) = match row.platform {
+            WirePlatform::Android => {
+                let version: u8 = row
+                    .version
+                    .as_u64()
+                    .and_then(|version| version.try_into().ok())
+                    .ok_or_else(|| protocol("invalid Android version"))?;
+                (Platform::Android, version.to_string())
+            }
+            WirePlatform::Ios => {
+                let version = row
+                    .version
+                    .as_str()
+                    .filter(|version| valid_label(version))
+                    .ok_or_else(|| protocol("invalid iOS version"))?;
+                (Platform::Ios, version.to_owned())
+            }
+        };
+        devices.push(Device {
+            id: DeviceId(row.id.clone()),
+            name: row.name.clone(),
+            platform,
+            version,
+            state: row.state.clone(),
+        });
+    }
+    Ok(Inventory {
+        devices,
+        warnings: wire.warnings.iter().map(|s| display_text(s)).collect(),
+    })
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() <= MAX_ID && id.trim() == id && valid_label(id)
+}
+
+fn valid_label(label: &str) -> bool {
+    label.len() <= MAX_LABEL && !label.trim().is_empty() && !label.chars().any(char::is_control)
+}
+
+fn display_text(text: &str) -> String {
+    text.chars()
+        .take(MAX_LABEL)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn protocol(message: &str) -> LauncherError {
+    LauncherError::Protocol(message.into())
+}
+
+fn transport(error: io::Error) -> LauncherError {
+    LauncherError::Transport(error.to_string())
+}
+
+struct Mcp {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Option<BufReader<ChildStdout>>,
+}
+
+impl Mcp {
+    fn spawn(executable: &std::path::Path) -> Result<Self, LauncherError> {
+        let child = Command::new(executable)
+            .arg("--mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // Do not retain or log arbitrary subprocess output. Redirecting
+            // also prevents stderr backpressure from stalling the protocol.
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(transport)?;
+        let mut session = Self {
+            child,
+            input: None,
+            output: None,
+        };
+        session.input = session.child.stdin.take();
+        session.output = session.child.stdout.take().map(BufReader::new);
+        nonblocking(session.input.as_ref().expect("piped stdin").as_fd())?;
+        nonblocking(
+            session
+                .output
+                .as_ref()
+                .expect("piped stdout")
+                .get_ref()
+                .as_fd(),
+        )?;
+        Ok(session)
+    }
+
+    fn send(&mut self, request: Value, deadline: Instant) -> Result<(), LauncherError> {
+        let mut frame = request.to_string().into_bytes();
+        frame.push(b'\n');
+        if frame.len() > MAX_FRAME {
+            return Err(protocol("MCP request exceeds frame limit"));
+        }
+        let input = self.input.as_mut().expect("MCP stdin is open");
+        let mut bytes = frame.as_slice();
+        while !bytes.is_empty() {
+            remaining(deadline)?;
+            match input.write(bytes) {
+                Ok(0) => return Err(LauncherError::Transport("MCP stdin closed".into())),
+                Ok(written) => bytes = &bytes[written..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    poll(input.as_fd(), libc::POLLOUT, deadline)?;
+                }
+                Err(e) => return Err(transport(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self, deadline: Instant) -> Result<Value, LauncherError> {
+        let output = self.output.as_mut().expect("MCP stdout is open");
+        let mut frame = Vec::new();
+        loop {
+            remaining(deadline)?;
+            let data = match output.fill_buf() {
+                Ok([]) => {
+                    return if frame.is_empty() {
+                        Err(LauncherError::Transport("MCP stdout closed".into()))
+                    } else {
+                        Err(protocol("truncated MCP response frame"))
+                    };
+                }
+                Ok(data) => data,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    poll(output.get_ref().as_fd(), libc::POLLIN, deadline)?;
+                    continue;
+                }
+                Err(e) => return Err(transport(e)),
+            };
+            let newline = data.iter().position(|&b| b == b'\n');
+            let len = newline.map_or(data.len(), |i| i + 1);
+            if frame.len() + len > MAX_FRAME
+                || (frame.len() + len == MAX_FRAME && newline.is_none())
+            {
+                return Err(protocol("MCP response exceeds frame limit"));
+            }
+            if newline.is_some() && len != data.len() {
+                return Err(protocol("unexpected data after MCP response"));
+            }
+            frame.extend_from_slice(&data[..len]);
+            output.consume(len);
+            if newline.is_some() {
+                return serde_json::from_slice(&frame)
+                    .map_err(|_| protocol("malformed MCP response JSON"));
+            }
+        }
+    }
+
+    fn request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, LauncherError> {
+        self.send(
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+            deadline,
+        )?;
+        let mut response = self.read_frame(deadline)?;
+        if response["jsonrpc"] != "2.0"
+            || response["id"].as_u64() != Some(id)
+            || response.get("method").is_some()
+        {
+            return Err(protocol("uncorrelated MCP response"));
+        }
+        match (response.get("result").is_some(), response.get("error")) {
+            (true, None) => Ok(response["result"].take()),
+            (false, Some(error)) if error["code"].as_i64().is_some() => {
+                let message = error["message"]
+                    .as_str()
+                    .ok_or_else(|| protocol("invalid JSON-RPC error"))?;
+                Err(LauncherError::Provider(display_text(message)))
+            }
+            _ => Err(protocol("invalid JSON-RPC response envelope")),
+        }
+    }
+
+    fn call_tool(
+        &mut self,
+        id: u64,
+        tool: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<String, LauncherError> {
+        let response = self.request(
+            id,
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+            Instant::now() + timeout,
+        )?;
+        let failed = response["isError"]
+            .as_bool()
+            .ok_or_else(|| protocol("invalid MCP tool status"))?;
+        let content = response["content"]
+            .as_array()
+            .filter(|content| content.len() == 1)
+            .ok_or_else(|| protocol("expected exactly one MCP tool content item"))?;
+        let text = content
+            .first()
+            .filter(|item| item["type"] == "text")
+            .and_then(|item| item["text"].as_str())
+            .ok_or_else(|| protocol("expected text in MCP tool result"))?;
+        if failed {
+            Err(LauncherError::Provider(display_text(text)))
+        } else {
+            Ok(text.to_owned())
+        }
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        self.input.take();
+        self.output.take();
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            // Only terminate the MCP child. A device started by the provider
+            // must not be killed with it, even on timeout.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn nonblocking(fd: BorrowedFd<'_>) -> Result<(), LauncherError> {
+    // SAFETY: fd belongs to an open child pipe, and both fcntl commands use
+    // the appropriate argument types. Only this client uses this pipe end.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(transport(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, LauncherError> {
+    let duration = deadline.saturating_duration_since(Instant::now());
+    if duration.is_zero() {
+        Err(LauncherError::Timeout)
+    } else {
+        Ok(duration)
+    }
+}
+
+fn poll(fd: BorrowedFd<'_>, events: libc::c_short, deadline: Instant) -> Result<(), LauncherError> {
+    let mut entry = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    loop {
+        let ms = remaining(deadline)?.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: `entry` is an initialized pollfd for one open descriptor.
+        let result = unsafe { libc::poll(&mut entry, 1, ms) };
+        if result > 0 {
+            return Ok(()); // I/O handles readiness, hangup, or pipe errors.
+        }
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(transport(error));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(mode: &str) -> Self {
+            let dir = env::temp_dir().join(format!(
+                "rntd-yozumi-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join(mode);
+            fs::write(&path, include_bytes!("../tests/fixtures/yozumi_mcp.py")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            Self { dir, path }
+        }
+
+        fn backend(&self) -> YozumiBackend {
+            let mut backend = YozumiBackend::from_config(Some(self.path.clone().into()))
+                .unwrap()
+                .unwrap();
+            backend.timeouts = Timeouts {
+                initialize: Duration::from_secs(5),
+                list: Duration::from_secs(5),
+                start: Duration::from_secs(5),
+            };
+            backend
+        }
+
+        fn calls(&self) -> Vec<Value> {
+            fs::read_to_string(self.path.with_extension("calls"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn assert_reaped(&self) {
+            let pid: libc::pid_t = fs::read_to_string(self.path.with_extension("pid"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            // SAFETY: kill with signal zero checks process existence only.
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn configuration_requires_an_explicit_absolute_executable() {
+        assert!(YozumiBackend::from_config(None).unwrap().is_none());
+        for path in ["", "yozumi", "/does/not/exist", "/"] {
+            assert!(matches!(
+                YozumiBackend::from_config(Some(path.into())),
+                Err(LauncherError::InvalidConfiguration(_))
+            ));
+        }
+        let fixture = Fixture::new("happy");
+        fs::set_permissions(&fixture.path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            YozumiBackend::from_config(Some(fixture.path.clone().into())),
+            Err(LauncherError::InvalidConfiguration(_))
+        ));
+    }
+
+    #[test]
+    fn process_inventory_and_exact_start() {
+        let fixture = Fixture::new("happy");
+        let backend = fixture.backend();
+        let inventory = backend.list_devices().unwrap();
+        assert_eq!(inventory.devices.len(), 2);
+        assert_eq!(inventory.devices[0].version, "16");
+        assert_eq!(inventory.devices[1].platform, Platform::Ios);
+        assert_eq!(inventory.devices[1].state.as_deref(), Some("Shutdown"));
+        assert_eq!(inventory.warnings, ["partial inventory"]);
+        fixture.assert_reaped();
+        let id = DeviceId("ios-uuid".into());
+        let ack = backend.start_device(&id).unwrap();
+        assert_eq!(ack.id, id);
+        assert_eq!(ack.message, "Opened Phone.");
+        fixture.assert_reaped();
+        let calls = fixture.calls();
+        let tools: Vec<_> = calls
+            .iter()
+            .filter(|call| call["method"] == "tools/call")
+            .map(|call| call["params"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools, ["list_devices", "list_devices", "start_device"]);
+        assert_eq!(
+            calls.last().unwrap()["params"]["arguments"]["id"],
+            "ios-uuid"
+        );
+    }
+
+    #[test]
+    fn selection_cannot_start_a_name_or_unknown_id() {
+        let fixture = Fixture::new("happy");
+        let error = fixture.backend().start_device(&DeviceId("Phone".into()));
+        assert!(matches!(error, Err(LauncherError::Provider(_))));
+        let calls = fixture.calls();
+        assert!(!calls.iter().any(|c| c["params"]["name"] == "start_device"));
+        fixture.assert_reaped();
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_responses_fail_closed() {
+        for mode in [
+            "wrong-id",
+            "malformed",
+            "oversize",
+            "duplicate",
+            "bad-inventory",
+        ] {
+            let fixture = Fixture::new(mode);
+            assert!(
+                matches!(
+                    fixture.backend().list_devices(),
+                    Err(LauncherError::Protocol(_))
+                ),
+                "mode {mode}"
+            );
+            fixture.assert_reaped();
+        }
+        let fixture = Fixture::new("wrong-ack");
+        assert!(matches!(
+            fixture.backend().start_device(&DeviceId("ios-uuid".into())),
+            Err(LauncherError::Protocol(_))
+        ));
+        fixture.assert_reaped();
+    }
+
+    #[test]
+    fn provider_error_and_stderr_do_not_hang() {
+        let fixture = Fixture::new("tool-error");
+        assert!(matches!(
+            fixture.backend().list_devices(),
+            Err(LauncherError::Provider(message)) if message == "provider failed"
+        ));
+        fixture.assert_reaped();
+        let fixture = Fixture::new("stderr");
+        assert_eq!(fixture.backend().list_devices().unwrap().devices.len(), 2);
+        fixture.assert_reaped();
+    }
+
+    #[test]
+    fn timeouts_kill_and_reap_the_mcp_process() {
+        for mode in ["timeout", "start-timeout"] {
+            let fixture = Fixture::new(mode);
+            let mut backend = fixture.backend();
+            if mode == "timeout" {
+                backend.timeouts.initialize = Duration::from_secs(2);
+            } else {
+                backend.timeouts.start = Duration::from_secs(2);
+            }
+            let start = Instant::now();
+            let result = if mode == "timeout" {
+                backend.list_devices().map(|_| ())
+            } else {
+                backend
+                    .start_device(&DeviceId("ios-uuid".into()))
+                    .map(|_| ())
+            };
+            assert_eq!(result, Err(LauncherError::Timeout));
+            assert!(start.elapsed() < Duration::from_secs(8));
+            fixture.assert_reaped();
+        }
+    }
+}
