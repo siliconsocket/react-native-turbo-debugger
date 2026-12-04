@@ -18,6 +18,17 @@ Install the debug package from a local npm tarball, configure the app's Debug bu
 
 To reproduce the four iOS and Android cases and verify that Release builds exclude the collector, follow the [network and state test runbook](docs/NETWORK_TEST_RUNBOOK.md).
 
+### Start an existing device with Yozumi (optional)
+
+Install Yozumi on macOS and make sure it can already list the Android emulator or iOS simulator you want to use. The target must have its system image or simulator runtime installed. Point the debugger at the executable **inside** the app bundle, using an absolute path:
+
+```sh
+# If Yozumi is installed in /Applications; adjust the path if needed.
+RNTD_YOZUMI_BIN="/Applications/Yozumi.app/Contents/MacOS/Yozumi" cargo run --locked
+```
+
+Open **Devices** to list existing targets and use **Start** on the target you want. This starts a device, not your React Native app, and does not enable live capture. Leave `RNTD_YOZUMI_BIN` unset to run without the integration. If listing or startup times out, refresh the list and check the target's state in Yozumi before retrying. See [launcher validation](docs/HANDOFF.md#validate-the-yozumi-launcher) for how to verify the exact device.
+
 ## Inspect the demo
 
 - **Expand** fills the workspace with the selected panel. **Restore** or **Esc** returns to the split layout, keeping the current selection and filters.

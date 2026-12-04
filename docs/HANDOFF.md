@@ -29,6 +29,14 @@ Start the desktop with `RNTD_LIVE=1 cargo run --locked` to listen on port 7410. 
 4. Expand and restore each panel. Try **Esc** as well as **Restore**. At 1024 × 700, switch log channels and open the event details drawer. At 1280 × 800 and 1440 × 900, compare both views with the [window captures](../README.md#window-captures).
 5. Enter fullscreen with the native green window button and exit. Confirm the original window size returns and the macOS controls remain visible and usable.
 
+### Validate the Yozumi launcher
+
+This is an opt-in macOS integration. Set `RNTD_YOZUMI_BIN` to the absolute path of the executable at `Yozumi.app/Contents/MacOS/Yozumi`, not to the `.app` directory. Check that the path exists and is executable by the account running the debugger. Yozumi must already be set up with an existing target and its runtime. Use Yozumi's Android SDK/AVDs for Android and an installed Xcode simulator runtime for iOS. No vendor SDK or MCP changes are needed.
+
+1. In **Devices**, check that the listed targets match Yozumi's inventory. Record the exact Yozumi ID and platform of an existing, stopped target. Use **Start** on that entry; display names can be shared by multiple targets.
+2. Check that the requested ID starts, not just that some device is running. For Android, use `adb devices -l` from Yozumi's SDK and match the Yozumi inventory entry to the actual emulator serial. If several emulators are present, confirm the AVD for each candidate with `adb -s SERIAL emu avd name`. Verify the selected serial's actual API level with `adb -s SERIAL shell getprop ro.build.version.sdk`. For iOS, use `xcrun simctl list devices booted` and match the simulator UUID to the exact ID in the inventory. Record the provider, ID, serial or UUID, and API level or runtime. Do not use the first running device as a substitute.
+3. Listing and starting each have a timeout. A timeout means the debugger did not get a result in time; it does not establish that the device failed to boot or that it is ready. Refresh the list and check the same ID in Yozumi before retrying. If the required target or runtime is unavailable, report the validation gap rather than creating or starting a substitute.
+
 ## Verification
 
 The Rust tests cover correlation, retry metadata, wire framing, state revisions, and cursor and selection behavior. The Trailhead walkthrough exercises the desktop without a mobile app. The runbook covers the four live mobile cases and the Release checks. [Desktop commands](../CONTRIBUTING.md#check-desktop-changes) · [Mobile test runbook](NETWORK_TEST_RUNBOOK.md)
