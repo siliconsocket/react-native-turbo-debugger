@@ -9,3 +9,6 @@ gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 gpui-component = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
