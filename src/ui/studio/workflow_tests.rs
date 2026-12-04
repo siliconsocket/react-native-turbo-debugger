@@ -2,7 +2,7 @@
 //! provider adapters pointed exclusively at subprocess recorders.
 use super::{Draft, Resource, Target};
 use crate::{
-    studio::StudioProviders,
+    studio::{StudioDeviceState, StudioProviders},
     studio_android::tests::{DOWNLOADABLE, Fixture as AndroidFixture, IMAGE},
     studio_ios::tests::{BOOTED, Fixture as IosFixture, IOS, PHONE, SHUTDOWN},
     ui::Debugger,
@@ -84,6 +84,63 @@ fn inventory_contains(view: &Entity<Debugger>, cx: &mut VisualTestContext, name:
     });
 }
 
+fn open_workspace(
+    cx: &mut TestAppContext,
+    providers: StudioProviders,
+) -> (Entity<Debugger>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+    });
+    let mut debugger = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Debugger::with_session(window, cx, providers, false, "", false));
+        debugger = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.run_until_parked();
+    (debugger.unwrap(), cx)
+}
+
+#[gpui::test]
+fn ios_open_from_a_stale_running_row_never_boots(cx: &mut TestAppContext) {
+    let ios = IosFixture::new();
+    let providers = StudioProviders::new(
+        Err(crate::launcher::LauncherError::Unconfigured),
+        Ok(Arc::new(ios.connected_provider())),
+    );
+    let (view, cx) = open_workspace(cx, providers);
+    click(cx, "devices");
+    click(cx, "studio-tab-iOS");
+    target(&view, cx, Resource::Devices(Target::Ios));
+    let device_state = |s: &Debugger, _: &App| {
+        s.studio
+            .ios
+            .devices
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .find(|row| row.id.0 == BOOTED)
+            .unwrap()
+            .state
+    };
+    assert_eq!(inspect(&view, cx, device_state), StudioDeviceState::Running);
+    ios.shut_down_booted_simulator(); // Change the provider after the row renders.
+    click(cx, "studio-iOS-open-row-0");
+
+    ios.assert_launches(&[]);
+    target(&view, cx, Resource::Devices(Target::Ios));
+    inspect(&view, cx, |s, _| {
+        assert!(matches!(&s.studio.message, Some(Err(s)) if s.contains("not booted")));
+    });
+    assert_eq!(inspect(&view, cx, device_state), StudioDeviceState::Stopped);
+    assert!(cx.debug_bounds("studio-iOS-start-row-0").is_some());
+}
+
 #[gpui::test]
 fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestAppContext) {
     let android = AndroidFixture::new();
@@ -95,19 +152,7 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
         Ok(Arc::new(android.connected_provider())),
         Ok(Arc::new(ios.connected_provider())),
     );
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
-    });
-    let mut debugger = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Debugger::with_session(window, cx, providers, false, "", false));
-        debugger = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = debugger.unwrap();
-    cx.simulate_resize(size(px(1440.), px(900.)));
-    cx.run_until_parked();
+    let (view, cx) = open_workspace(cx, providers);
 
     click(cx, "pause");
     let before = inspect(&view, cx, |s, _| {
@@ -189,7 +234,7 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
     click(cx, "studio-tab-iOS");
     target(&view, cx, Resource::Devices(Target::Ios));
     click(cx, "studio-iOS-start-row-1"); // Start a stopped simulator, then Open it.
-    click(cx, "studio-iOS-start-row-1");
+    click(cx, "studio-iOS-open-row-1");
     click(cx, "studio-iOS-stop-row-0");
     cx.simulate_keystrokes("escape");
     click(cx, "studio-iOS-stop-row-0");

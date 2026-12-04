@@ -7,7 +7,8 @@ use super::*;
 use crate::{
     launcher::{DeviceId, Platform},
     studio::{
-        CatalogItem, StudioAction, StudioDevice, StudioInventory, StudioProvider, valid_device_name,
+        CatalogItem, StudioAction, StudioDevice, StudioDeviceState, StudioInventory,
+        StudioProvider, valid_device_name,
     },
 };
 use gpui_component::input::InputEvent;
@@ -207,6 +208,7 @@ impl Operation {
     fn progress(&self) -> &'static str {
         match self.action {
             StudioAction::Start(_) => "Starting device…",
+            StudioAction::Open(_) => "Opening simulator…",
             StudioAction::Stop(_) => "Stopping device…",
             StudioAction::Download(_) => "Downloading system image…",
             StudioAction::Create { .. } => "Creating virtual device…",
@@ -314,14 +316,16 @@ impl Studio {
     fn can_act(&self, target: Target, action: &StudioAction) -> bool {
         let library = self.library(target);
         let resource = match action {
-            StudioAction::Start(_) | StudioAction::Stop(_) => Resource::Devices(target),
+            StudioAction::Start(_) | StudioAction::Open(_) | StudioAction::Stop(_) => {
+                Resource::Devices(target)
+            }
             _ => Resource::Catalog(target),
         };
         if self.pending.is_some() || self.reads.contains(&resource) {
             return false;
         }
         match action {
-            StudioAction::Start(id) | StudioAction::Stop(id) => library
+            StudioAction::Start(id) | StudioAction::Open(id) | StudioAction::Stop(id) => library
                 .devices
                 .as_ref()
                 .and_then(|result| result.as_ref().ok())
@@ -330,7 +334,13 @@ impl Studio {
                         row.id == *id
                             && match action {
                                 StudioAction::Start(_) => row.can_start,
-                                _ => row.can_stop,
+                                StudioAction::Open(_) => {
+                                    target == Target::Ios
+                                        && row.state == StudioDeviceState::Running
+                                        && row.can_start
+                                }
+                                StudioAction::Stop(_) => row.can_stop,
+                                _ => false,
                             }
                     })
                 }),

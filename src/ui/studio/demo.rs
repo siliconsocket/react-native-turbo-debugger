@@ -157,6 +157,19 @@ impl StudioProvider for Demo {
             || LauncherError::Provider("This demo item does not support that action.".into());
         let mut state = self.contents.lock().unwrap();
         match action {
+            StudioAction::Open(id) => {
+                let item = state
+                    .devices
+                    .iter()
+                    .find(|device| {
+                        self.target == Target::Ios
+                            && &device.id == id
+                            && device.state == StudioDeviceState::Running
+                            && device.can_start
+                    })
+                    .ok_or_else(unsupported)?;
+                Ok(format!("Demo: {} opened.", item.name))
+            }
             StudioAction::Start(id) | StudioAction::Stop(id) => {
                 let item = state
                     .devices

@@ -606,6 +606,7 @@ impl StudioProvider for StudioAndroid {
             .map_err(|_| provider("Another Android Studio operation is in progress"))?;
         match action {
             StudioAction::Start(id) => self.start(id),
+            StudioAction::Open(_) => Err(provider("Android devices do not support Open")),
             StudioAction::Stop(id) => self.stop(id),
             StudioAction::Download(id) => self.download(id),
             StudioAction::Create {
