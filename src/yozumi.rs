@@ -429,7 +429,7 @@ impl Drop for Mcp {
     }
 }
 
-fn nonblocking(fd: BorrowedFd<'_>) -> Result<(), LauncherError> {
+pub(crate) fn nonblocking(fd: BorrowedFd<'_>) -> Result<(), LauncherError> {
     // SAFETY: fd belongs to an open child pipe, and both fcntl commands use
     // the appropriate argument types. Only this client uses this pipe end.
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
@@ -441,7 +441,7 @@ fn nonblocking(fd: BorrowedFd<'_>) -> Result<(), LauncherError> {
     Ok(())
 }
 
-fn remaining(deadline: Instant) -> Result<Duration, LauncherError> {
+pub(crate) fn remaining(deadline: Instant) -> Result<Duration, LauncherError> {
     let duration = deadline.saturating_duration_since(Instant::now());
     if duration.is_zero() {
         Err(LauncherError::Timeout)
@@ -450,7 +450,11 @@ fn remaining(deadline: Instant) -> Result<Duration, LauncherError> {
     }
 }
 
-fn poll(fd: BorrowedFd<'_>, events: libc::c_short, deadline: Instant) -> Result<(), LauncherError> {
+pub(crate) fn poll(
+    fd: BorrowedFd<'_>,
+    events: libc::c_short,
+    deadline: Instant,
+) -> Result<(), LauncherError> {
     let mut entry = libc::pollfd {
         fd: fd.as_raw_fd(),
         events,
@@ -537,6 +541,42 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.dir).unwrap();
         }
+    }
+
+    #[test]
+    fn stalled_android_inventory_warns_and_preserves_ios() {
+        use crate::device_backend::DeviceBackend;
+        let fixture = Fixture::new("happy");
+        let emulator = fixture.dir.join("emulator");
+        let pidfile = fixture.dir.join("android.pid");
+        fs::write(
+            &emulator,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 30\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&emulator, fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = DeviceBackend {
+            emulator: Ok(emulator),
+            ios: Ok(Some(fixture.backend())),
+        };
+        let start = Instant::now();
+        let inventory = backend.list_devices().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(8));
+        assert!(
+            inventory
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("Android:") && w.to_lowercase().contains("tim"))
+        );
+        assert!(inventory.devices.iter().any(|d| d.id.0 == "ios:ios-uuid"));
+        let pid: libc::pid_t = fs::read_to_string(pidfile).unwrap().trim().parse().unwrap();
+        // SAFETY: signal zero checks existence without altering the process.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        fixture.assert_reaped();
     }
 
     #[test]
