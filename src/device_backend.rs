@@ -28,10 +28,10 @@ impl Drop for InventoryChild {
     }
 }
 
-fn android_output(path: &Path) -> Result<Vec<u8>, LauncherError> {
-    let deadline = Instant::now() + ANDROID_INVENTORY_TIMEOUT;
+fn android_output(mut command: Command, timeout: Duration) -> Result<Vec<u8>, LauncherError> {
+    let deadline = Instant::now() + timeout;
     let mut child = InventoryChild(
-        Command::new(path)
+        command
             .arg("-list-avds")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -79,6 +79,49 @@ fn android_output(path: &Path) -> Result<Vec<u8>, LauncherError> {
     }
 }
 
+pub(crate) fn valid_avd_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('-')
+        && !matches!(name, "." | "..")
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+pub(crate) fn android_avd_names(
+    command: Command,
+    timeout: Duration,
+) -> Result<Vec<String>, LauncherError> {
+    let output = android_output(command, timeout)?;
+    let text = std::str::from_utf8(&output)
+        .map_err(|_| LauncherError::Protocol("invalid AVD inventory".into()))?;
+    let mut seen = std::collections::HashSet::new();
+    text.lines()
+        .map(|name| {
+            if !valid_avd_name(name) || !seen.insert(name) {
+                return Err(LauncherError::Protocol(
+                    "invalid or duplicate AVD name".into(),
+                ));
+            }
+            Ok(name.to_owned())
+        })
+        .collect()
+}
+
+pub(crate) fn spawn_android_avd(mut command: Command, name: &str) -> Result<Child, LauncherError> {
+    command
+        .args(["-avd", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| LauncherError::Transport(e.to_string()))
+}
+
+pub(crate) const ANDROID_LAUNCH_MESSAGE: &str =
+    "Android emulator launch requested; check its boot status";
+
 pub struct DeviceBackend {
     pub(crate) emulator: Result<PathBuf, String>,
     pub(crate) ios: Result<Option<YozumiBackend>, LauncherError>,
@@ -97,44 +140,28 @@ impl DeviceBackend {
             .emulator
             .as_ref()
             .map_err(|e| LauncherError::InvalidConfiguration(e.clone()))?;
-        let output = android_output(path)?;
-        let text = std::str::from_utf8(&output)
-            .map_err(|_| LauncherError::Protocol("invalid AVD inventory".into()))?;
-        let mut devices = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for name in text.lines() {
-            // AVD names are also command arguments. Reject options, paths and ambiguous rows.
-            if name.is_empty()
-                || name.len() > 255
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                || name.starts_with('-')
-                || !seen.insert(name)
-            {
-                return Err(LauncherError::Protocol(
-                    "invalid or duplicate AVD name".into(),
-                ));
-            }
-            devices.push(Device {
-                id: DeviceId(format!("android:{name}")),
-                platform: Platform::Android,
-                name: name.into(),
-                version: "SDK AVD".into(),
-                state: None,
-            });
-        }
-        Ok(devices)
+        Ok(
+            android_avd_names(Command::new(path), ANDROID_INVENTORY_TIMEOUT)?
+                .into_iter()
+                .map(|name| Device {
+                    id: DeviceId(format!("android:{name}")),
+                    platform: Platform::Android,
+                    name,
+                    version: "SDK AVD".into(),
+                    state: None,
+                })
+                .collect(),
+        )
     }
 }
 
-fn executable(path: &Path) -> bool {
+pub(crate) fn executable(path: &Path) -> bool {
     path.is_absolute()
         && path
             .metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
-fn find_emulator() -> Result<PathBuf, String> {
+pub(crate) fn find_emulator() -> Result<PathBuf, String> {
     // SDK roots take precedence. PATH entries must be absolute; never execute a shell.
     let mut candidates = Vec::new();
     for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
@@ -202,19 +229,13 @@ impl LauncherBackend for DeviceBackend {
                 .emulator
                 .as_ref()
                 .map_err(|e| LauncherError::InvalidConfiguration(e.clone()))?;
-            let mut child = Command::new(path)
-                .args(["-avd", name])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| LauncherError::Transport(e.to_string()))?;
+            let mut child = spawn_android_avd(Command::new(path), name)?;
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
             Ok(LaunchAck {
                 id: id.clone(),
-                message: "Android emulator launch requested; check its boot status".into(),
+                message: ANDROID_LAUNCH_MESSAGE.into(),
             })
         } else if let Some(raw) = id.0.strip_prefix("ios:") {
             let ios = self

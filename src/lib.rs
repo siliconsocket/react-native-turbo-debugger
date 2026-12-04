@@ -6,6 +6,8 @@ pub mod launcher;
 pub mod mock;
 pub mod session;
 pub mod studio;
+#[cfg(unix)]
+pub mod studio_android;
 #[cfg(target_os = "macos")]
 pub mod studio_ios;
 pub mod ui;

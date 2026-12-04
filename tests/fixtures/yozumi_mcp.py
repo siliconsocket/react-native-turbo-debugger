@@ -16,6 +16,9 @@ def reply(request, result):
 def tool(request, payload, error=False):
     reply(request, {"isError": error, "content": [{"type": "text", "text": json.dumps(payload) if not error else payload}]})
 
+if mode == "delayed-malformed":
+    time.sleep(6)
+
 for line in sys.stdin:
     request = json.loads(line)
     with open(sys.argv[0] + ".calls", "a") as f:
@@ -30,7 +33,7 @@ for line in sys.stdin:
     if method == "initialize":
         if mode == "wrong-id":
             request["id"] = 99
-        if mode == "malformed":
+        if mode in ("malformed", "delayed-malformed"):
             print("{", flush=True)
             continue
         if mode == "oversize":
