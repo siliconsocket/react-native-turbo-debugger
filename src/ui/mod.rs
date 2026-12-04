@@ -1,14 +1,16 @@
 mod code;
 mod console;
 mod investigation;
-mod launcher;
+mod studio;
+mod studio_art;
 mod theme;
 
-use crate::launcher::LauncherBackend;
 use crate::{app::Capture, bridge, mock, session::*};
+use crate::{launcher::LauncherError, studio::StudioProviders};
 use gpui::{prelude::*, *};
 use gpui_component::{Sizable, Theme, input::InputState, switch::Switch};
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
+pub use studio_art::StudioAssets;
 use theme::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +67,7 @@ fn key_action(
 }
 
 pub struct Debugger {
-    launcher: launcher::LauncherState,
+    studio: studio::Studio,
     devices_view: bool,
     maximized: Option<Panel>,
     capture: Capture,
@@ -84,13 +86,22 @@ pub struct Debugger {
 
 impl Debugger {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_launcher(window, cx, None)
+        Self::with_studio(
+            window,
+            cx,
+            StudioProviders::new(
+                Err(LauncherError::Unconfigured),
+                Err(LauncherError::Unconfigured),
+            ),
+        )
     }
 
-    pub fn with_launcher(
+    /// Inject the independently configured platform slots; constructing the
+    /// debugger does not access either provider.
+    pub fn with_studio(
         window: &mut Window,
         cx: &mut Context<Self>,
-        backend: Option<Arc<dyn LauncherBackend>>,
+        providers: StudioProviders,
     ) -> Self {
         Theme::global_mut(cx).highlight_theme = code::syntax_theme();
         let scenario = std::env::var("RNTD_SCENARIO").unwrap_or_default();
@@ -146,7 +157,7 @@ impl Debugger {
         let focus = cx.focus_handle();
         focus.focus(window);
         Self {
-            launcher: launcher::LauncherState::new(backend),
+            studio: studio::Studio::new(providers, window, cx),
             devices_view: false,
             maximized: None,
             capture,
@@ -165,6 +176,7 @@ impl Debugger {
     }
 
     fn navigate(&mut self, state: bool) {
+        self.studio.leave();
         self.maximized = None;
         self.devices_view = false;
         self.state_view = state;
@@ -191,8 +203,9 @@ impl Debugger {
     ) -> Stateful<Div> {
         row()
             .id(SharedString::from(id.into()))
-            .focusable()
-            .tab_stop(true)
+            .when(!self.studio.modal_open(), |button| {
+                button.focusable().tab_stop(true)
+            })
             .cursor_pointer()
             .h(px(27.))
             .px_2()
@@ -209,6 +222,9 @@ impl Debugger {
             .focus(|s| s.border_color(color("key")))
             .child(label.into())
             .on_click(cx.listener(move |this, _, window, cx| {
+                if this.studio.modal_open() {
+                    return;
+                }
                 let previous_panel = this.maximized;
                 f(this, cx);
                 if this.maximized != previous_panel {
@@ -239,9 +255,7 @@ impl Render for Debugger {
         self.capture.reconcile_action(self.state_sources);
         let width = f32::from(window.viewport_size().width);
         let rail = width < 1280.;
-        let title = if self.devices_view {
-            "DEVICES"
-        } else if self.state_view {
+        let title = if self.state_view {
             "STATE INVESTIGATION"
         } else {
             "SESSION CONSOLE"
@@ -325,13 +339,7 @@ impl Render for Debugger {
                 if rail { "Devices" } else { "▣    Devices" },
                 self.devices_view,
                 cx,
-                |s, cx| {
-                    s.devices_view = true;
-                    s.maximized = None;
-                    if !s.launcher.loaded && !s.launcher.pending {
-                        s.refresh_devices(cx);
-                    }
-                },
+                |s, cx| s.enter_studio(cx),
             ));
         let toolbar = row()
             .h(px(44.))
@@ -410,7 +418,7 @@ impl Render for Debugger {
                 },
             );
         let content = if self.devices_view {
-            self.devices_panel(cx)
+            self.studio_panel(width - if rail { 88. } else { 168. }, cx)
         } else if self.state_view {
             self.investigation(width, window, cx)
         } else {
@@ -419,12 +427,21 @@ impl Render for Debugger {
         col()
             .id("debugger")
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             .font_family("IBM Plex Sans")
             .text_size(px(13.))
             .text_color(color("text"))
             .bg(rgb(0x131617))
-            .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                if s.devices_view && s.studio_key(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                if s.studio.modal_open() {
+                    return;
+                }
                 match key_action(
                     s.state_view,
                     s.devices_view,
@@ -433,7 +450,10 @@ impl Render for Debugger {
                     &event.keystroke.key,
                 ) {
                     Some(KeyAction::RestorePanel) => s.maximized = None,
-                    Some(KeyAction::Navigate { state }) => s.navigate(state),
+                    Some(KeyAction::Navigate { state }) => {
+                        s.navigate(state);
+                        s.focus.focus(window);
+                    }
                     Some(KeyAction::SetNative(native)) => s.native = native,
                     Some(KeyAction::ToggleDrawer) => s.drawer = !s.drawer,
                     Some(KeyAction::Move(delta)) => s.move_selection(delta),
@@ -449,8 +469,13 @@ impl Render for Debugger {
                     .flex_1()
                     .min_h_0()
                     .child(sidebar)
-                    .child(col().flex_1().px_3().pb_3().child(toolbar).child(content)),
+                    .child(if self.devices_view {
+                        col().flex_1().child(content)
+                    } else {
+                        col().flex_1().px_3().pb_3().child(toolbar).child(content)
+                    }),
             )
+            .children(self.studio_dialog(window, cx))
     }
 }
 
