@@ -7,7 +7,7 @@ use crate::launcher::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     ffi::OsString,
     io::{self, BufRead, BufReader, Write},
@@ -107,15 +107,19 @@ impl YozumiBackend {
         self.start_checked(id, Some(Platform::Ios))
     }
 
-    fn inventory(&self, child: &mut Mcp) -> Result<Inventory, LauncherError> {
+    pub(crate) fn list_ios(&self) -> Result<Inventory, LauncherError> {
+        self.inventory(&mut self.connect()?, true)
+    }
+
+    fn inventory(&self, child: &mut Mcp, ios_only: bool) -> Result<Inventory, LauncherError> {
         let text = child.call_tool(2, "list_devices", json!({}), self.timeouts.list)?;
-        parse_inventory(&text)
+        parse_inventory(&text, ios_only)
     }
 }
 
 impl LauncherBackend for YozumiBackend {
     fn list_devices(&self) -> Result<Inventory, LauncherError> {
-        self.inventory(&mut self.connect()?)
+        self.inventory(&mut self.connect()?, false)
     }
 
     fn start_device(&self, id: &DeviceId) -> Result<LaunchAck, LauncherError> {
@@ -135,9 +139,14 @@ impl YozumiBackend {
         // Refresh inside this session; never launch by display name, list
         // index, a partial match, or an ambiguous provider response.
         let mut child = self.connect()?;
-        if !self.inventory(&mut child)?.devices.iter().any(|device| {
-            device.id == *id && platform.as_ref().is_none_or(|p| &device.platform == p)
-        }) {
+        if !self
+            .inventory(&mut child, platform == Some(Platform::Ios))?
+            .devices
+            .iter()
+            .any(|device| {
+                device.id == *id && platform.as_ref().is_none_or(|p| &device.platform == p)
+            })
+        {
             return Err(LauncherError::Provider(
                 "The selected Yozumi device is no longer listed".into(),
             ));
@@ -157,7 +166,7 @@ impl YozumiBackend {
 
 #[derive(Deserialize)]
 struct WireInventory {
-    devices: Vec<WireDevice>,
+    devices: Vec<Value>,
     warnings: Vec<String>,
 }
 
@@ -183,14 +192,34 @@ struct WireAck {
     message: String,
 }
 
-fn parse_inventory(text: &str) -> Result<Inventory, LauncherError> {
+fn parse_inventory(text: &str, ios_only: bool) -> Result<Inventory, LauncherError> {
     let wire: WireInventory =
         serde_json::from_str(text).map_err(|_| protocol("invalid device inventory"))?;
+    let mut id_counts = HashMap::new();
+    if ios_only {
+        for id in wire
+            .devices
+            .iter()
+            .filter_map(|row| row.get("id").and_then(Value::as_str))
+        {
+            *id_counts.entry(id).or_insert(0usize) += 1;
+        }
+    }
     let mut seen = HashSet::new();
     let mut devices = Vec::with_capacity(wire.devices.len());
-    for row in &wire.devices {
+    for raw in &wire.devices {
+        if ios_only && raw.get("platform").and_then(Value::as_str) == Some("android") {
+            continue;
+        }
+        let row: WireDevice = serde_json::from_value(raw.clone())
+            .map_err(|_| protocol("invalid device inventory entry"))?;
+        // A start request carries only an ID, so a collision with even an
+        // otherwise malformed Android row must not select the wrong device.
+        if ios_only && id_counts.get(row.id.as_str()) != Some(&1) {
+            return Err(protocol("invalid or duplicate device inventory entry"));
+        }
         if !valid_id(&row.id)
-            || !seen.insert(row.id.as_str())
+            || !seen.insert(row.id.clone())
             || !valid_label(&row.name)
             || row
                 .state
@@ -606,7 +635,7 @@ mod tests {
         );
         assert!(
             backend
-                .start_device(&DeviceId("ios:android-id".into()))
+                .start_device(&DeviceId("ios:hs_123".into()))
                 .is_err()
         );
         assert!(backend.start_device(&DeviceId("sdk_phone".into())).is_err());
@@ -630,6 +659,54 @@ mod tests {
             .collect();
         assert_eq!(starts.len(), 1);
         assert_eq!(starts[0]["params"]["arguments"]["id"], "ios-uuid");
+    }
+
+    #[test]
+    fn combined_ios_ignores_malformed_android_fields_but_rejects_ambiguous_ids() {
+        use crate::device_backend::DeviceBackend;
+        let fixture = Fixture::new("bad-inventory");
+        let emulator = fixture.dir.join("emulator");
+        fs::write(&emulator, "#!/bin/sh\nprintf 'sdk_phone\\n'\n").unwrap();
+        fs::set_permissions(&emulator, fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = DeviceBackend {
+            emulator: Ok(emulator),
+            ios: Ok(Some(fixture.backend())),
+        };
+        let inventory = backend.list_devices().unwrap();
+        assert_eq!(
+            inventory
+                .devices
+                .iter()
+                .map(|d| d.id.0.as_str())
+                .collect::<Vec<_>>(),
+            ["android:sdk_phone", "ios:ios-uuid"]
+        );
+        assert!(!inventory.warnings.iter().any(|w| w.starts_with("iOS:")));
+        assert!(
+            backend
+                .start_device(&DeviceId("ios:ios-uuid".into()))
+                .is_ok()
+        );
+        fixture.assert_reaped();
+
+        let duplicate = Fixture::new("duplicate");
+        assert!(matches!(
+            duplicate.backend().list_ios(),
+            Err(LauncherError::Protocol(_))
+        ));
+        assert!(
+            duplicate
+                .backend()
+                .start_ios(&DeviceId("hs_123".into()))
+                .is_err()
+        );
+        assert!(
+            !duplicate
+                .calls()
+                .iter()
+                .any(|c| c["params"]["name"] == "start_device")
+        );
+        duplicate.assert_reaped();
     }
 
     #[test]
