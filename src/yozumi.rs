@@ -577,7 +577,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             backend.timeouts = Timeouts {
-                initialize: Duration::from_secs(5),
+                // Allow fixture startup without changing the production deadline.
+                initialize: Duration::from_secs(15),
                 list: Duration::from_secs(5),
                 start: Duration::from_secs(5),
             };
@@ -812,20 +813,34 @@ mod tests {
             "bad-inventory",
         ] {
             let fixture = Fixture::new(mode);
+            let result = fixture.backend().list_devices();
             assert!(
-                matches!(
-                    fixture.backend().list_devices(),
-                    Err(LauncherError::Protocol(_))
-                ),
-                "mode {mode}"
+                matches!(result, Err(LauncherError::Protocol(_))),
+                "mode {mode}: expected a protocol error, got {result:?}"
             );
             fixture.assert_reaped();
         }
         let fixture = Fixture::new("wrong-ack");
-        assert!(matches!(
-            fixture.backend().start_device(&DeviceId("ios-uuid".into())),
-            Err(LauncherError::Protocol(_))
-        ));
+        let result = fixture.backend().start_device(&DeviceId("ios-uuid".into()));
+        assert!(
+            matches!(result, Err(LauncherError::Protocol(_))),
+            "mode wrong-ack: expected a protocol error, got {result:?}"
+        );
+        fixture.assert_reaped();
+    }
+
+    #[test]
+    fn delayed_malformed_initialize_reports_the_parser_error() {
+        let fixture = Fixture::new("delayed-malformed");
+        assert_eq!(
+            fixture.backend().list_devices(),
+            Err(LauncherError::Protocol(
+                "malformed MCP response JSON".into()
+            ))
+        );
+        let calls = fixture.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["method"], "initialize");
         fixture.assert_reaped();
     }
 
