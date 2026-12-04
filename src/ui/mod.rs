@@ -22,6 +22,24 @@ enum Panel {
     Details,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StateKey {
+    Move(isize),
+    CloseDrawer,
+}
+
+fn state_key(state_view: bool, devices_view: bool, key: &str) -> Option<StateKey> {
+    if !state_view || devices_view {
+        return None;
+    }
+    match key {
+        "up" => Some(StateKey::Move(-1)),
+        "down" => Some(StateKey::Move(1)),
+        "escape" => Some(StateKey::CloseDrawer),
+        _ => None,
+    }
+}
+
 pub struct Debugger {
     launcher: launcher::LauncherState,
     devices_view: bool,
@@ -396,15 +414,12 @@ impl Render for Debugger {
                         "d" => s.drawer = !s.drawer,
                         _ => return,
                     }
-                } else if s.state_view {
-                    match event.keystroke.key.as_str() {
-                        "up" => s.move_selection(-1),
-                        "down" => s.move_selection(1),
-                        "escape" => s.drawer = false,
-                        _ => return,
-                    }
                 } else {
-                    return;
+                    match state_key(s.state_view, s.devices_view, &event.keystroke.key) {
+                        Some(StateKey::Move(delta)) => s.move_selection(delta),
+                        Some(StateKey::CloseDrawer) => s.drawer = false,
+                        None => return,
+                    }
                 }
                 cx.notify()
             }))
@@ -417,5 +432,24 @@ impl Render for Debugger {
                     .child(sidebar)
                     .child(col().flex_1().px_3().pb_3().child(toolbar).child(content)),
             )
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::{StateKey, state_key};
+
+    #[test]
+    fn devices_do_not_route_keys_to_hidden_state_investigation() {
+        for key in ["up", "down", "escape"] {
+            assert_eq!(state_key(true, true, key), None, "{key} while on Devices");
+            assert_eq!(state_key(false, false, key), None, "{key} on Console");
+        }
+        assert_eq!(state_key(true, false, "up"), Some(StateKey::Move(-1)));
+        assert_eq!(state_key(true, false, "down"), Some(StateKey::Move(1)));
+        assert_eq!(
+            state_key(true, false, "escape"),
+            Some(StateKey::CloseDrawer)
+        );
     }
 }
