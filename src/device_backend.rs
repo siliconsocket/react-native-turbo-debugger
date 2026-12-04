@@ -1,83 +1,22 @@
-//! Combined inventory: Android SDK AVDs and Yozumi iOS simulators.
+//! Local launcher compatibility and shared Android SDK discovery.
 use crate::launcher::{
     Device, DeviceId, Inventory, LaunchAck, LauncherBackend, LauncherError, Platform,
 };
-use crate::yozumi::YozumiBackend;
+#[cfg(target_os = "macos")]
+use crate::{
+    studio::{StudioAction, StudioDeviceState, StudioProvider},
+    studio_ios::IosStudioProvider,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::{
     env,
-    io::{self, Read},
-    os::fd::AsFd,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const ANDROID_INVENTORY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_INVENTORY_BYTES: usize = 256 * 1024;
-
-// Always reap the direct inventory child, including on timeout or malformed output.
-struct InventoryChild(Child);
-
-impl Drop for InventoryChild {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-
-fn android_output(mut command: Command, timeout: Duration) -> Result<Vec<u8>, LauncherError> {
-    let deadline = Instant::now() + timeout;
-    let mut child = InventoryChild(
-        command
-            .arg("-list-avds")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| LauncherError::Transport(e.to_string()))?,
-    );
-    let mut stdout = child.0.stdout.take().expect("piped stdout");
-    crate::yozumi::nonblocking(stdout.as_fd())?;
-    let mut output = Vec::new();
-    let mut buf = [0; 4096];
-    loop {
-        crate::yozumi::remaining(deadline)?;
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if output.len() + n > MAX_INVENTORY_BYTES {
-                    return Err(LauncherError::Protocol("AVD inventory too large".into()));
-                }
-                output.extend_from_slice(&buf[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                crate::yozumi::poll(stdout.as_fd(), libc::POLLIN, deadline)?;
-            }
-            Err(e) => return Err(LauncherError::Transport(e.to_string())),
-        }
-    }
-    loop {
-        if let Some(status) = child
-            .0
-            .try_wait()
-            .map_err(|e| LauncherError::Transport(e.to_string()))?
-        {
-            return if status.success() {
-                Ok(output)
-            } else {
-                Err(LauncherError::Provider(
-                    "Android emulator could not list AVDs".into(),
-                ))
-            };
-        }
-        let remaining = crate::yozumi::remaining(deadline)?;
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
-    }
-}
 
 pub(crate) fn valid_avd_name(name: &str) -> bool {
     !name.is_empty()
@@ -90,10 +29,15 @@ pub(crate) fn valid_avd_name(name: &str) -> bool {
 }
 
 pub(crate) fn android_avd_names(
-    command: Command,
+    mut command: Command,
     timeout: Duration,
 ) -> Result<Vec<String>, LauncherError> {
-    let output = android_output(command, timeout)?;
+    let output = crate::process_io::output(
+        command.arg("-list-avds"),
+        timeout,
+        MAX_INVENTORY_BYTES,
+        "Android AVD inventory",
+    )?;
     let text = std::str::from_utf8(&output)
         .map_err(|_| LauncherError::Protocol("invalid AVD inventory".into()))?;
     let mut seen = std::collections::HashSet::new();
@@ -124,14 +68,16 @@ pub(crate) const ANDROID_LAUNCH_MESSAGE: &str =
 
 pub struct DeviceBackend {
     pub(crate) emulator: Result<PathBuf, String>,
-    pub(crate) ios: Result<Option<YozumiBackend>, LauncherError>,
+    #[cfg(target_os = "macos")]
+    ios: IosStudioProvider,
 }
 
 impl DeviceBackend {
     pub fn from_env() -> Self {
         Self {
             emulator: find_emulator(),
-            ios: YozumiBackend::from_env(),
+            #[cfg(target_os = "macos")]
+            ios: IosStudioProvider::from_env(),
         }
     }
 
@@ -194,26 +140,24 @@ impl LauncherBackend for DeviceBackend {
             Ok(devices) => result.devices.extend(devices),
             Err(e) => result.warnings.push(format!("Android: {e}")),
         }
-        match &self.ios {
-            Ok(Some(ios)) => match ios.list_ios() {
-                Ok(inventory) => {
-                    result.warnings.extend(inventory.warnings);
-                    result.devices.extend(
-                        inventory
-                            .devices
-                            .into_iter()
-                            .filter(|d| d.platform == Platform::Ios)
-                            .map(|mut d| {
-                                d.id.0 = format!("ios:{}", d.id.0);
-                                d
-                            }),
-                    );
-                }
-                Err(e) => result.warnings.push(format!("iOS: {e}")),
-            },
-            Ok(None) => result
-                .warnings
-                .push("iOS: set RNTD_YOZUMI_BIN to enable simulators".into()),
+        #[cfg(target_os = "macos")]
+        match self.ios.inventory_with_warnings() {
+            Ok(inventory) => {
+                result.warnings.extend(inventory.warnings);
+                result
+                    .devices
+                    .extend(inventory.devices.into_iter().map(|d| Device {
+                        id: DeviceId(format!("ios:{}", d.id.0)),
+                        platform: d.platform,
+                        name: d.name,
+                        version: d.system,
+                        state: match d.state {
+                            StudioDeviceState::Stopped => Some("Shutdown".into()),
+                            StudioDeviceState::Running => Some("Booted".into()),
+                            StudioDeviceState::Busy | StudioDeviceState::Unknown => None,
+                        },
+                    }));
+            }
             Err(e) => result.warnings.push(format!("iOS: {e}")),
         }
         Ok(result)
@@ -238,28 +182,20 @@ impl LauncherBackend for DeviceBackend {
                 message: ANDROID_LAUNCH_MESSAGE.into(),
             })
         } else if let Some(raw) = id.0.strip_prefix("ios:") {
-            let ios = self
-                .ios
-                .as_ref()
-                .map_err(Clone::clone)?
-                .as_ref()
-                .ok_or(LauncherError::Unconfigured)?;
-            // Membership must be iOS, not merely any Yozumi device.
-            if !ios
-                .list_ios()?
-                .devices
-                .iter()
-                .any(|d| d.platform == Platform::Ios && d.id.0 == raw)
+            #[cfg(target_os = "macos")]
             {
-                return Err(LauncherError::Provider(
-                    "The selected iOS simulator is no longer listed".into(),
-                ));
+                Ok(LaunchAck {
+                    id: id.clone(),
+                    message: self
+                        .ios
+                        .perform(&StudioAction::Start(DeviceId(raw.into())))?,
+                })
             }
-            let ack = ios.start_ios(&DeviceId(raw.into()))?;
-            Ok(LaunchAck {
-                id: id.clone(),
-                message: ack.message,
-            })
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = raw;
+                Err(LauncherError::Unconfigured)
+            }
         } else {
             Err(LauncherError::Provider("Unknown device provider".into()))
         }

@@ -1,13 +1,14 @@
 use super::*;
+use crate::studio::Profile;
 use serde_json::Value;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::atomic::AtomicUsize;
 
-const IMAGE: &str = "system-images;android-35;google_apis;arm64-v8a";
-const DOWNLOADABLE: &str = "system-images;android-36;google_apis_playstore;arm64-v8a";
+pub(crate) const IMAGE: &str = "system-images;android-35;google_apis;arm64-v8a";
+pub(crate) const DOWNLOADABLE: &str = "system-images;android-36;google_apis_playstore;arm64-v8a";
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-struct Fixture {
+pub(crate) struct Fixture {
     home: PathBuf,
     avds: PathBuf,
     sdk: PathBuf,
@@ -15,7 +16,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let home = env::temp_dir().canonicalize().unwrap().join(format!(
             "rntd-studio-android-{}-{}",
             std::process::id(),
@@ -47,23 +48,44 @@ impl Fixture {
             "#!/bin/sh\nexit 2\n",
         )
         .unwrap();
-        let mut studio =
-            StudioAndroid::from_context(sdk.join("emulator/emulator"), |key| match key {
-                "HOME" => Some(home.clone().into()),
-                "ANDROID_AVD_HOME" => Some(avds.clone().into()),
-                _ => None,
-            })
-            .unwrap();
-        studio.lsof = Some(sdk.join("lsof"));
-        // Only this fixture's registration directory is read, even on hosts
-        // that happen to be running other (unrelated) emulators.
-        studio.registrations = vec![avds.join("running")];
+        let studio = Self::fixture_provider(&home, &avds, &sdk);
         Self {
             home,
             avds,
             sdk,
             studio,
         }
+    }
+
+    fn fixture_provider(home: &Path, avds: &Path, sdk: &Path) -> StudioAndroid {
+        let mut studio =
+            StudioAndroid::from_context(sdk.join("emulator/emulator"), |key| match key {
+                "HOME" => Some(home.into()),
+                "ANDROID_AVD_HOME" => Some(avds.into()),
+                _ => None,
+            })
+            .unwrap();
+        studio.lsof = Some(sdk.join("lsof"));
+        // Only this fixture's registration directory is read.
+        studio.registrations = vec![avds.join("running")];
+        studio
+    }
+
+    pub(crate) fn connected_provider(&self) -> StudioAndroid {
+        Self::fixture_provider(&self.home, &self.avds, &self.sdk)
+    }
+
+    pub(crate) fn seed_running(&self) {
+        let data = self.add_avd(&self.avds, "Pixel_Test");
+        self.register(&self.avds.join("running"), "Pixel_Test", &data, 5554);
+    }
+
+    pub(crate) fn expected_create_path(&self) -> PathBuf {
+        self.avds.join("New_Pixel.avd")
+    }
+
+    pub(crate) fn expected_sdk_arg(&self) -> String {
+        format!("--sdk_root={}", self.sdk.display())
     }
 
     fn add_avd(&self, root: &Path, name: &str) -> PathBuf {
@@ -93,13 +115,13 @@ impl Fixture {
         fs::write(self.home.join("console_pid"), pid.to_string()).unwrap();
     }
 
-    fn mode(&self, value: &str) {
+    pub(crate) fn mode(&self, value: &str) {
         fs::write(self.home.join("mode"), value).unwrap();
     }
 
-    fn calls(&self) -> Vec<Value> {
+    pub(crate) fn calls(&self) -> Vec<Value> {
         fs::read_to_string(self.home.join("calls.tsv"))
-            .unwrap()
+            .unwrap_or_default()
             .lines()
             .map(|line| {
                 let mut fields = line.split('\t');
@@ -386,6 +408,30 @@ fn create_uses_an_installed_package_and_exact_profile_without_overwrite() {
     );
     assert_eq!(creates[1]["avds"], f.avds.to_str().unwrap());
     assert_eq!(creates[1]["stdin"], "");
+}
+
+#[test]
+fn installed_images_only_offer_and_accept_profiles_of_the_same_family() {
+    let f = Fixture::new();
+    f.mode("family-images");
+    let tv_image = "system-images;android-35;google-tv;arm64-v8a";
+    let catalog = f.studio.catalog().unwrap();
+    let tv = catalog.iter().find(|row| row.id == tv_image).unwrap();
+    assert_eq!(
+        tv.profiles
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["tv_1080p"]
+    );
+    for (image, mismatched) in [(tv_image, "pixel_8"), (IMAGE, "tv_1080p")] {
+        assert!(
+            f.studio
+                .perform(&Fixture::create_action(image, mismatched, "New_Pixel"))
+                .is_err()
+        );
+    }
+    assert!(f.mutations().is_empty());
 }
 
 #[test]

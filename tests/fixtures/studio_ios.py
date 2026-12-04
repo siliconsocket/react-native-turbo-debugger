@@ -1,5 +1,4 @@
-#!/usr/bin/python3
-"""Fixture process handling only fake MCP, xcode-select and xcrun calls."""
+"""Disposable local Xcode fixture; no command is forwarded to the real tools."""
 import json
 import os
 from pathlib import Path
@@ -10,11 +9,9 @@ root = Path(sys.argv[0]).parent
 args = sys.argv[1:]
 device = "12AB4567-1234-5678-9012-1234567890AB"
 other = "11111111-2222-3333-4444-555555555555"
-
-
-def record(args):
-    with (root / "calls").open("a") as f:
-        f.write(json.dumps([args, os.environ["RNTD_FIXTURE_DEVELOPER_DIR"] or None]) + "\n")
+new_id = "FFFFFFFF-1111-2222-3333-444444444444"
+runtime = "com.apple.CoreSimulator.SimRuntime.iOS-18-1"
+context = os.environ["RNTD_FIXTURE_DEVELOPER_DIR"]
 
 
 def flag(name):
@@ -26,11 +23,25 @@ def stall():
     time.sleep(30)
 
 
+def update_devices(mutate):
+    path = root / "inventory"
+    snapshot = json.loads(path.read_text())
+    mutate(snapshot["devices"][runtime])
+    tmp = root / f"inventory.{os.getpid()}"
+    tmp.write_text(json.dumps(snapshot))
+    tmp.replace(path)
+
+
+with (root / "calls").open("a") as f:
+    f.write(json.dumps([args, context or None]) + "\n")
+
 if args == ["-p"]:
-    record(args)
+    assert not context
     print((root / "selected").read_text())
-elif args == ["simctl", "list", "-j"]:
-    record(args)
+    sys.exit()
+
+assert context == str(root / "Xcode fixture.app" / "Contents" / "Developer")
+if args == ["simctl", "list", "-j"]:
     if flag("list-timeout"):
         stall()
     if flag("too-large"):
@@ -39,56 +50,33 @@ elif args == ["simctl", "list", "-j"]:
         print("unused stderr", file=sys.stderr)
         sys.exit(1)
     print((root / "inventory").read_text())
+elif args == ["simctl", "boot", other]:
+    if flag("boot-timeout"):
+        stall()
+    if flag("boot-error"):
+        sys.exit(1)
+    if flag("record-state"):
+        update_devices(lambda rows: next(row for row in rows if row["udid"] == other).update(state="Booted"))
 elif args == ["simctl", "shutdown", device]:
-    record(args)
     if flag("shutdown-timeout"):
         stall()
+    if flag("record-state"):
+        update_devices(lambda rows: next(row for row in rows if row["udid"] == device).update(state="Shutdown"))
 elif len(args) == 5 and args[:2] == ["simctl", "create"]:
-    record(args)
+    assert args[3:] == ["com.apple.CoreSimulator.SimDeviceType.iPhone-16", runtime]
     if flag("create-timeout"):
         stall()
-    print(device if flag("reused-uuid") else "FFFFFFFF-1111-2222-3333-444444444444")
-elif args == ["--mcp"]:
-    for line in sys.stdin:
-        request = json.loads(line)
-        method = request["method"]
-        if method == "initialize":
-            if flag("initialize-timeout"):
-                stall()
-            result = {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "yozumi"},
-            }
-        elif method == "notifications/initialized":
-            continue
-        else:
-            assert method == "tools/call"
-            tool = request["params"]["name"]
-            params = request["params"]["arguments"]
-            record([tool, params])
-            if tool == "list_devices":
-                assert params == {}
-                payload = {
-                    "devices": [
-                        {"id": device, "name": "Matched phone", "platform": "ios",
-                         "version": "iOS 18.1", "state": "Booting" if flag("booting") else "Booted"},
-                        {"id": other, "name": "Other phone", "platform": "ios",
-                         "version": "18.1", "state": "Shutdown"},
-                        {"id": "hs_123", "name": "Android phone", "platform": "android", "version": 16},
-                    ],
-                    "warnings": ["partial Yozumi inventory"] if flag("partial") else [],
-                }
-            else:
-                assert tool == "start_device" and params["id"] in (device, other)
-                if flag("start-timeout"):
-                    stall()
-                payload = {
-                    "id": "wrong-target" if flag("wrong-ack") else params["id"],
-                    "message": "Opened exact simulator.",
-                }
-            result = {"isError": False, "content": [{"type": "text", "text": json.dumps(payload)}]}
-        print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+    if flag("record-state"):
+        update_devices(lambda rows: rows.append(dict(udid=new_id, name=args[2], state="Shutdown", isAvailable=True)))
+    print(device if flag("reused-uuid") else new_id)
+elif len(args) == 5 and args[:4] == [
+    "-a", str(Path(context) / "Applications" / "Simulator.app"), "--args", "-CurrentDeviceUDID"
+]:
+    assert args[-1] in (device, other)
+    if flag("open-timeout"):
+        os.close(sys.stdout.fileno())  # still running after stdout reaches EOF
+        stall()
+    if flag("open-error"):
+        sys.exit(1)
 else:
-    record(args)
     raise AssertionError(f"unexpected fixture invocation: {args}")

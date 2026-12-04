@@ -1,54 +1,88 @@
-# Device Studio UI handoff
+# Devices workspace
 
-**Devices** embeds a GPUI workspace. Its composition follows the external Yozumi
-reference at revision `8b350006d249c7aff56ff406defdaa9e508c7d61` and the local
-`app/src/main.rs` working copy inspected alongside it (`nav`, `body`, `ios_body`,
-`catalog` and the dialog/status render). Start on **Virtual devices**; switch to
-**System images** for Android images and iOS runtimes, or **iOS Simulator** for
-the local simulator list. The host debugger keeps its own shell, typography,
-semantic colors and capture/navigation controls. No Yozumi source code, palette,
-or artwork was imported.
+**Devices** runs inside the debugger's existing GPUI window. **Virtual devices**
+and **System images** each have independent Android and iOS tabs. Refresh reads
+the visible resource. Search matches names, metadata, and IDs. Command/Ctrl+F
+focuses search. Escape clears search, then returns from System images to Virtual
+devices, then returns to the capture view you came from.
 
-## Offline preview
+**Create device** in Virtual devices defaults to the current tab. Switching the
+form's platform clears the image, profile, and name and reloads the chosen
+platform's catalog. Only installed images/runtimes with compatible choices are
+offered. Confirmation revalidates the chosen IDs with the provider; success
+refreshes Virtual devices on the platform that created the device. Cancel makes
+no changes. Stop and Android image download also require confirmation.
+
+## Provider limits
+
+- Android uses the configured Android SDK's tools and the normal AVD lookup.
+  The Android catalog may contact the SDK's package sources. No license is
+  accepted automatically; resolve license and tool installation problems in
+  Android Studio. Creation needs an existing, unambiguous AVD home and does not
+  overwrite an existing AVD. The form filters profiles by image family; the
+  Android tools remain the final authority on whether a package and profile
+  can be used together. Stop is disabled unless the AVD registration and
+  local console ownership can be confirmed. An unknown state is not the same as
+  stopped.
+- iOS pins the resolved Xcode location for the debugger session. Restart the
+  debugger after changing Xcode selection. Only iOS simulators are shown. Start
+  requests a boot for the selected available UUID; Open hands the selected UUID
+  to that Xcode's Simulator app. Launch acknowledgement does not prove the
+  requested window is foreground, particularly if Simulator is already open.
+  Stop targets an available, currently booted UUID. Creation uses only available
+  runtimes and model compatibility reported by Xcode. Get additional runtimes in
+  Xcode Settings → Components. No runtime download, cloning, erasure, or deletion
+  is offered for iOS.
+- No device action attaches or changes a React Native capture session.
+  Acknowledgements are not readiness checks. If an action times out or cannot be
+  confirmed, refresh and check the exact target before retrying.
+
+## Offline regression
 
 ```sh
-RNTD_STUDIO_DEMO=1 cargo run --locked
-RNTD_STUDIO_DEMO=1 RNTD_SIZE=1024x700 cargo run --locked
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The demo uses isolated in-memory providers: Start/Open, Stop, Download and
-Create mutate only that window's fixture. There are no SDK, simulator,
-subprocess or network calls. Test the following:
+The GPUI fixture drives the actual debugger window tree with the Android and
+iOS adapters pointed at disposable command recorders. It checks both tabs of
+each view, search/refresh, Android Start/Stop/Download/Create, iOS
+Start/Open/Stop/Create, cancel, stale profiles, cross-platform form resets,
+exact action arguments, refreshed target inventories, and capture navigation.
+The command fixtures never invoke actual platform tools. Headless coverage
+does not establish native rendering, real SDK compatibility, or device readiness.
 
-1. Open Devices from Console or State. It starts on Virtual devices with
-   Android illustrations, system and state columns. Search by name, runtime,
-   detail or ID; Command/Ctrl+F focuses search. Escape clears search.
-2. Check the iOS list, both System images tabs, and Refresh library. At a compact
-   window size the branded navigation moves above the content. Refresh reads
-   only the visible resource.
-3. Open an installed image's Create dialog. The name is initially focused.
-   Choose a profile/model, try a blank name (submission disabled), and submit a
-   nonblank name with Enter. The corresponding inventory is refreshed on
-   success. Using an existing demo name exercises the inline error.
-4. Open a downloadable image's confirmation or confirm a Stop. Cancel or
-   Escape dismisses without performing the action; focus returns to the opener.
-   While an action is pending it cannot be dismissed or resubmitted.
-5. With no active search or dialog, Escape returns from a subpage to Virtual
-   devices and then to the previously visible Console or State. Verify capture
-   controls and captured events still work on those views.
+## Native desktop smoke
 
-## Integration seam
+Have an independent validator run the exact candidate in a macOS desktop
+session. Do not use the real providers or a running capture bridge in this run:
 
-- Construct `ui::Debugger::with_studio(window, cx, providers)` with
-  `studio::StudioProviders`. `Debugger::new` has two unconfigured slots, while
-  `with_demo_studio` injects the offline fixture. Provider wiring for a
-  production application is separate from the UI.
-- Inventory/catalog reads run off the UI thread and keep independent resource
-  states for Android and iOS. The UI submits an opaque ID using its explicit
-  provider slot and current capability. An action acknowledgement does not
-  mutate displayed rows; the workspace reads fresh inventory or catalog.
-  Timeout status says the outcome is unknown.
-- `ui::StudioAssets` is the asset source installed by the binary. A different
-  GPUI host can delegate its `studio/` paths to that source. Cargo embeds artwork
-  when each SVG is present; absent files or a host without those asset paths use
-  glyph fallbacks. No runtime dependency on the source checkout is required.
+```sh
+RNTD_LIVE=0 RNTD_STUDIO_DEMO=1 RNTD_SIZE=1440x900 cargo run --locked
+# Quit the same debugger normally before repeating at the compact size.
+RNTD_LIVE=0 RNTD_STUDIO_DEMO=1 RNTD_SIZE=1024x700 cargo run --locked
+```
+
+1. Capture Console before opening Devices. Open Devices and capture the
+   two Virtual devices tabs and the two System images tabs. At 1440 × 900
+   the workspace navigation is on the left; at 1024 × 700 it moves above the
+   content. In both sizes there is one debugger window with the host title bar.
+2. Capture Create on Android and again just after switching to iOS. Verify
+   previous choices and typed name are gone. Use an installed image/runtime,
+   select a compatible profile/model, edit the name and verify Cancel/Escape.
+   Repeat and confirm with a unique demo name. Capture the resulting inventory.
+3. Open a running demo simulator; try Start, Stop, and Android Download in
+   the demo and check the updated rows. Capture one confirmation with the
+   cancel and confirm buttons visible. Command+F, search, and Escape must
+   remain usable. Use Command+1 and Command+2 to return to capture views; append
+   a demo event while paused, resume, and verify inspection still works.
+4. Save window-only PNGs in a scratch directory outside the checkout. Record
+   the candidate commit and tree, executable hash, macOS version, actual window
+   sizes, the steps taken, and the screenshot filenames and SHA-256 hashes.
+   Compare Console and State against the [checked-in host captures](../README.md#window-captures)
+   at a matching size. Compare the normal and compact Devices frames for
+   readable tabs, intact toolbars, complete action labels, dismissible dialogs,
+   and no clipped inputs or footer. Record what matched and any differences;
+   do not infer a visual match from headless tests. If no desktop or window
+   capture is available, record that gap separately from fixture results.

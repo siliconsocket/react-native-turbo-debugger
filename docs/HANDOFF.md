@@ -18,6 +18,7 @@ Start the desktop with `RNTD_LIVE=1 cargo run --locked` to listen on port 7410. 
 | Session data and wire protocol | [Session types](../src/session.rs), [bridge](../src/bridge.rs), and [demo source](../src/mock.rs) | IDs are stable within a session and timestamps are elapsed milliseconds. The bridge accepts version 1 Network clients and state transitions up to 16 KiB. Related events share an explicit correlation ID. |
 | Capture and inspection | [Capture model](../src/app.rs) | Revisions are tracked per session, source, and store or atom. Pausing pins the visible cursor while capture continues. Stopping preserves captured data for inspection. |
 | Desktop shell | [Startup](../src/main.rs) and [workspace](../src/ui/mod.rs) | macOS owns the window controls. Panel expansion fills the workspace and preserves selection and filters on restore. |
+| Devices | [Workspace](../src/ui/studio.rs), [Android](../src/studio_android.rs), and [iOS](../src/studio_ios.rs) | The existing Devices entry uses independent first-party platform providers. Inventory and catalog reads run off the UI thread; successful actions refresh the selected resource. |
 | Instruments | [Console](../src/ui/console.rs) and [State Investigation](../src/ui/investigation.rs) | The three source switches filter the state history. If a switch hides the selection, the inspector uses the newest visible transition or shows an empty state. |
 | Appearance | [Theme](../src/ui/theme.rs), [tokens](../assets/tokens.json), and [code renderer](../src/ui/code.rs) | Snapshots, response bodies, and log arguments use selectable, Monokai-inspired JSON rendering. |
 
@@ -29,10 +30,8 @@ Start the desktop with `RNTD_LIVE=1 cargo run --locked` to listen on port 7410. 
 4. Expand and restore each panel. Try **Esc** as well as **Restore**. At 1024 × 700, switch log channels and open the event details drawer. At 1280 × 800 and 1440 × 900, compare both views with the [window captures](../README.md#window-captures).
 5. Enter fullscreen with the native green window button and exit. Confirm the original window size returns and the macOS controls remain visible and usable.
 
-### Validate the device launcher
+### Validate Devices
 
-Android uses the existing Android Studio SDK emulator and its normal AVD lookup, including `ANDROID_AVD_HOME` when set. Configure `ANDROID_HOME` or `ANDROID_SDK_ROOT`, or use an absolute SDK emulator directory on `PATH`. iOS uses Yozumi: set `RNTD_YOZUMI_BIN` to the absolute executable inside `Yozumi.app/Contents/MacOS`. Missing or invalid configuration is reported independently in Devices. Do not create, clone, or copy devices.
+Run `cargo test --locked` for the headless GPUI and disposable command-fixture checks. Use the [native desktop smoke walkthrough](DEVICE_STUDIO_UI.md#native-desktop-smoke) for the separate screenshot comparison. Neither run requires downloading images, creating or changing real devices, or sending a capture event from a phone.
 
-1. Compare Android entries against the SDK's `emulator -list-avds`; compare iOS entries against Yozumi's Xcode simulator inventory. Select an existing stopped target by exact provider and ID, then Start.
-2. For Android, match the AVD to an actual serial with `adb -s SERIAL emu avd name` and verify the API with `adb -s SERIAL shell getprop ro.build.version.sdk`. For iOS, match the UUID with `xcrun simctl list devices booted`. Record provider, exact ID, serial or UUID and API/runtime. Do not substitute a different running target.
-3. An acknowledgement or timeout does not establish readiness or failure. Refresh and inspect the same target before retrying. If a required target or runtime is unavailable, report the coverage gap instead of creating a substitute.
+Live readiness is a separate check, not implied by the fixtures. With explicitly authorized, existing test targets, compare Android inventory with the selected Android SDK emulator's `-list-avds` and iOS with the same Xcode context's `xcrun simctl list -j`. Match the exact AVD to its emulator serial and measure its API; match the exact iOS UUID and measure its runtime. Do not substitute another target. Start, Open and Stop acknowledgements do not prove device readiness or which Simulator window is visible. A timeout may have succeeded; refresh and verify the exact target before retrying. Report which operations were actually run.

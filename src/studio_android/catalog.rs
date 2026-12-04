@@ -117,11 +117,78 @@ pub(super) fn display_label(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
-pub(super) fn profiles(text: &str) -> Result<Vec<Profile>, LauncherError> {
-    let invalid =
-        || LauncherError::Protocol("Malformed or ambiguous Android hardware profiles".into());
+pub(super) struct HardwareProfile {
+    pub profile: Profile,
+    tag: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Family {
+    Handheld,
+    Tv,
+    Wear,
+    Automotive,
+    Desktop,
+    Xr,
+}
+
+fn family(tag: &str) -> Option<Family> {
+    let category = |prefix: &str| {
+        tag == prefix
+            || tag
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(['-', '_']))
+    };
+    match tag {
+        "" | "default" | "aosp_atd" | "google_atd" => Some(Family::Handheld),
+        _ if category("android-tv") || category("google-tv") => Some(Family::Tv),
+        _ if category("android-wear") => Some(Family::Wear),
+        _ if category("android-automotive") => Some(Family::Automotive),
+        _ if category("android-desktop") => Some(Family::Desktop),
+        _ if category("android-xr") || category("google-xr") => Some(Family::Xr),
+        _ if category("google_apis") => Some(Family::Handheld),
+        _ => None,
+    }
+}
+
+impl HardwareProfile {
+    pub fn fits(&self, image: &str) -> bool {
+        image_parts(image)
+            .and_then(|(_, tag, _)| family(tag))
+            .is_some_and(|image| Some(image) == family(self.tag.as_deref().unwrap_or("")))
+    }
+}
+
+fn invalid_profiles() -> LauncherError {
+    LauncherError::Protocol("Malformed or ambiguous Android hardware profiles".into())
+}
+
+struct ProfileFields<'a> {
+    id: &'a str,
+    name: Option<&'a str>,
+    tag: Option<&'a str>,
+}
+
+impl ProfileFields<'_> {
+    fn finish(self, profiles: &mut Vec<HardwareProfile>) -> Result<(), LauncherError> {
+        if profiles.len() >= 256 {
+            return Err(invalid_profiles());
+        }
+        profiles.push(HardwareProfile {
+            profile: Profile {
+                id: self.id.into(),
+                name: self.name.ok_or_else(invalid_profiles)?.into(),
+            },
+            tag: self.tag.map(str::to_owned),
+        });
+        Ok(())
+    }
+}
+
+pub(super) fn profiles(text: &str) -> Result<Vec<HardwareProfile>, LauncherError> {
+    let invalid = invalid_profiles;
     let mut saw_header = false;
-    let mut pending = None;
+    let mut pending: Option<ProfileFields<'_>> = None;
     let mut ids = HashSet::new();
     let mut indexes = HashSet::new();
     let mut profiles = Vec::new();
@@ -136,39 +203,46 @@ pub(super) fn profiles(text: &str) -> Result<Vec<Profile>, LauncherError> {
             }
             saw_header = true;
         } else if let Some(value) = line.strip_prefix("id:") {
+            if let Some(fields) = pending.take() {
+                fields.finish(&mut profiles)?;
+            }
             let (index, quoted) = value.trim().split_once(" or ").ok_or_else(invalid)?;
             let index = index.parse::<u32>().map_err(|_| invalid())?;
             let id = quoted
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
                 .ok_or_else(invalid)?;
-            if !saw_header
-                || pending.is_some()
-                || !valid_profile(id)
-                || !ids.insert(id)
-                || !indexes.insert(index)
-            {
+            if !saw_header || !valid_profile(id) || !ids.insert(id) || !indexes.insert(index) {
                 return Err(invalid());
             }
-            pending = Some(id);
-        } else if let Some(name) = line.strip_prefix("Name:").map(str::trim) {
-            let id = pending.take().ok_or_else(invalid)?;
-            if !display_label(name) || profiles.len() >= 256 {
-                return Err(invalid());
-            }
-            profiles.push(Profile {
-                id: id.into(),
-                name: name.into(),
+            pending = Some(ProfileFields {
+                id,
+                name: None,
+                tag: None,
             });
-        } else if !line.starts_with("OEM")
-            && !line.starts_with("Tag")
-            && !line.bytes().all(|b| b == b'-')
+        } else if let Some(name) = line.strip_prefix("Name:").map(str::trim) {
+            let fields = pending.as_mut().ok_or_else(invalid)?;
+            if !display_label(name) || fields.name.replace(name).is_some() {
+                return Err(invalid());
+            }
+        } else if let Some(tag) = line
+            .strip_prefix("Tag")
+            .and_then(|field| field.trim_start().strip_prefix(':'))
         {
+            let tag = tag.trim();
+            let fields = pending.as_mut().ok_or_else(invalid)?;
+            if !token(tag) || fields.tag.replace(tag).is_some() {
+                return Err(invalid());
+            }
+        } else if !line.starts_with("OEM") && !line.bytes().all(|b| b == b'-') {
             return Err(invalid());
         }
     }
-    if !saw_header || pending.is_some() {
+    if !saw_header {
         return Err(invalid());
+    }
+    if let Some(fields) = pending {
+        fields.finish(&mut profiles)?;
     }
     Ok(profiles)
 }

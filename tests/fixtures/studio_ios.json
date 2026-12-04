@@ -29,7 +29,7 @@
     "com.apple.CoreSimulator.SimRuntime.iOS-18-1": [
       {"udid": "12AB4567-1234-5678-9012-1234567890AB", "name": "Matched phone", "state": "Booted", "isAvailable": true},
       {"udid": "11111111-2222-3333-4444-555555555555", "name": "Other phone", "state": "Shutdown", "isAvailable": true},
-      {"udid": "11111111-2222-3333-4444-555555555556", "name": "Xcode-only phone", "state": "Booted", "isAvailable": true}
+      {"udid": "11111111-2222-3333-4444-555555555556", "name": "Second running phone", "state": "Booted", "isAvailable": true}
     ],
     "com.apple.CoreSimulator.SimRuntime.tvOS-18-1": [
       {"udid": "11111111-2222-3333-4444-555555555557", "name": "TV", "state": "Booted", "isAvailable": true}

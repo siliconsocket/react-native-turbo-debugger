@@ -5,8 +5,9 @@ mod studio;
 mod studio_art;
 mod theme;
 
+use crate::launcher::LauncherError;
+use crate::studio::StudioProviders;
 use crate::{app::Capture, bridge, mock, session::*};
-use crate::{launcher::LauncherError, studio::StudioProviders};
 use gpui::{prelude::*, *};
 use gpui_component::{Sizable, Theme, input::InputState, switch::Switch};
 use std::collections::HashSet;
@@ -86,14 +87,7 @@ pub struct Debugger {
 
 impl Debugger {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_studio(
-            window,
-            cx,
-            StudioProviders::new(
-                Err(LauncherError::Unconfigured),
-                Err(LauncherError::Unconfigured),
-            ),
-        )
+        Self::with_studio(window, cx, StudioProviders::local())
     }
 
     /// Inject the independently configured platform slots; constructing the
@@ -103,9 +97,25 @@ impl Debugger {
         cx: &mut Context<Self>,
         providers: StudioProviders,
     ) -> Self {
+        Self::with_session(
+            window,
+            cx,
+            providers,
+            std::env::var("RNTD_LIVE").as_deref() == Ok("1"),
+            &std::env::var("RNTD_SCENARIO").unwrap_or_default(),
+            std::env::var("RNTD_VIEW").as_deref() == Ok("state"),
+        )
+    }
+
+    fn with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        providers: StudioProviders,
+        live: bool,
+        scenario: &str,
+        state_view: bool,
+    ) -> Self {
         Theme::global_mut(cx).highlight_theme = code::syntax_theme();
-        let scenario = std::env::var("RNTD_SCENARIO").unwrap_or_default();
-        let live = std::env::var("RNTD_LIVE").as_deref() == Ok("1");
         let mut bridge_error = false;
         let capture = if live {
             match bridge::listen() {
@@ -142,7 +152,7 @@ impl Debugger {
             }
             Capture::live()
         } else {
-            let mut capture = Capture::new(mock::scenario(&scenario));
+            let mut capture = Capture::new(mock::scenario(scenario));
             capture.connected = scenario != "disconnected";
             capture
         };
@@ -163,7 +173,7 @@ impl Debugger {
             capture,
             live,
             bridge_error,
-            state_view: std::env::var("RNTD_VIEW").as_deref() == Ok("state"),
+            state_view,
             tab: 0,
             native: false,
             drawer: false,
@@ -201,8 +211,10 @@ impl Debugger {
         cx: &mut Context<Self>,
         f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
+        let id = id.into();
         row()
-            .id(SharedString::from(id.into()))
+            .debug_selector(|| id.clone())
+            .id(SharedString::from(id))
             .when(!self.studio.modal_open(), |button| {
                 button.focusable().tab_stop(true)
             })

@@ -1,10 +1,14 @@
 mod demo;
 mod view;
+#[cfg(all(test, target_os = "macos"))]
+mod workflow_tests;
 
 use super::*;
 use crate::{
     launcher::{DeviceId, Platform},
-    studio::{CatalogItem, StudioAction, StudioDevice, StudioProvider},
+    studio::{
+        CatalogItem, StudioAction, StudioDevice, StudioInventory, StudioProvider, valid_device_name,
+    },
 };
 use gpui_component::input::InputEvent;
 use std::{
@@ -17,7 +21,6 @@ enum Page {
     #[default]
     Virtual,
     Images,
-    Simulators,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +71,7 @@ impl Resource {
 type Read<T> = Result<Vec<T>, LauncherError>;
 
 enum Data {
-    Devices(Read<StudioDevice>),
+    Devices(Result<StudioInventory, LauncherError>),
     Catalog(Read<CatalogItem>),
 }
 
@@ -81,16 +84,16 @@ fn read_provider(resource: Resource, provider: &dyn StudioProvider) -> Data {
     let invalid = || LauncherError::Protocol("provider returned invalid or duplicate IDs".into());
     match resource {
         Resource::Devices(target) => Data::Devices(guarded(|| {
-            let devices = provider.inventory()?;
+            let inventory = provider.inventory_with_warnings()?;
             let mut ids = HashSet::new();
-            if devices.iter().any(|device| {
+            if inventory.devices.iter().any(|device| {
                 device.platform != target.platform()
                     || device.id.0.is_empty()
                     || !ids.insert(&device.id.0)
             }) {
                 return Err(invalid());
             }
-            Ok(devices)
+            Ok(inventory)
         })),
         Resource::Catalog(_) => Data::Catalog(guarded(|| {
             let items = provider.catalog()?;
@@ -113,18 +116,46 @@ fn read_provider(resource: Resource, provider: &dyn StudioProvider) -> Data {
 
 #[derive(Default)]
 struct Library {
-    devices: Option<Read<StudioDevice>>,
+    devices: Option<Result<StudioInventory, LauncherError>>,
     catalog: Option<Read<CatalogItem>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Options {
+    Images,
+    Profiles,
+}
+
+#[derive(Clone)]
+struct CreateDraft {
+    target: Target,
+    image: Option<String>,
+    profile: Option<String>,
+    options: Option<Options>,
+}
+
+impl CreateDraft {
+    fn new(target: Target, image: Option<String>) -> Self {
+        Self {
+            target,
+            image,
+            profile: None,
+            options: None,
+        }
+    }
+
+    fn choose_image(&mut self, id: String) {
+        if self.image.as_ref() != Some(&id) {
+            self.image = Some(id);
+            self.profile = None;
+        }
+        self.options = None;
+    }
 }
 
 #[derive(Clone)]
 enum Draft {
-    Create {
-        target: Target,
-        item: CatalogItem,
-        profile: usize,
-        profiles_open: bool,
-    },
+    Create(CreateDraft),
     Download {
         target: Target,
         item: CatalogItem,
@@ -138,20 +169,15 @@ enum Draft {
 impl Draft {
     fn action(&self, name: &str) -> Option<(Target, StudioAction)> {
         match self {
-            Self::Create {
-                target,
-                item,
-                profile,
-                ..
-            } => {
-                let name = name.trim();
-                let profile = item.profiles.get(*profile)?;
-                (!name.is_empty()).then(|| {
+            Self::Create(draft) => {
+                let image = draft.image.clone()?;
+                let profile = draft.profile.clone()?;
+                valid_device_name(&draft.target.platform(), name).then(|| {
                     (
-                        *target,
+                        draft.target,
                         StudioAction::Create {
-                            image: item.id.clone(),
-                            profile: profile.id.clone(),
+                            image,
+                            profile,
                             name: name.to_owned(),
                         },
                     )
@@ -191,6 +217,7 @@ impl Operation {
 pub(super) struct Studio {
     providers: StudioProviders,
     page: Page,
+    device_tab: Target,
     image_tab: Target,
     android: Library,
     ios: Library,
@@ -212,24 +239,12 @@ impl Studio {
         cx: &mut Context<Debugger>,
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search devices"));
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Device name"));
-        for input in [&search, &name] {
-            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
-                .detach();
-        }
-        cx.subscribe_in(&name, window, |debugger, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { secondary: false })
-                && debugger.devices_view
-                && debugger.studio.modal_open()
-            {
-                debugger.submit_studio_dialog(window, cx);
-                cx.notify();
-            }
-        })
-        .detach();
+        cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         Self {
             providers,
             page: Page::default(),
+            device_tab: Target::Android,
             image_tab: Target::Android,
             android: Library::default(),
             ios: Library::default(),
@@ -241,8 +256,15 @@ impl Studio {
             dialog_focus: cx.focus_handle(),
             origin: None,
             search,
-            name,
+            name: Self::name_input(window, cx),
         }
+    }
+
+    fn name_input(window: &mut Window, cx: &mut Context<Debugger>) -> Entity<InputState> {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Device name"));
+        cx.subscribe(&name, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        name
     }
 
     pub(super) fn modal_open(&self) -> bool {
@@ -264,9 +286,8 @@ impl Studio {
 
     fn resource(&self) -> Resource {
         match self.page {
-            Page::Virtual => Resource::Devices(Target::Android),
+            Page::Virtual => Resource::Devices(self.device_tab),
             Page::Images => Resource::Catalog(self.image_tab),
-            Page::Simulators => Resource::Devices(Target::Ios),
         }
     }
 
@@ -304,8 +325,8 @@ impl Studio {
                 .devices
                 .as_ref()
                 .and_then(|result| result.as_ref().ok())
-                .is_some_and(|rows| {
-                    rows.iter().any(|row| {
+                .is_some_and(|inventory| {
+                    inventory.devices.iter().any(|row| {
                         row.id == *id
                             && match action {
                                 StudioAction::Start(_) => row.can_start,
@@ -327,7 +348,7 @@ impl Studio {
                 profile,
                 name,
             } => {
-                !name.trim().is_empty()
+                valid_device_name(&target.platform(), name)
                     && !self.reads.contains(&Resource::Devices(target))
                     && library
                         .catalog
@@ -368,6 +389,14 @@ impl Debugger {
 
     fn change_studio_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.studio.page = page;
+        self.ensure_studio_read(cx);
+    }
+
+    fn change_studio_tab(&mut self, target: Target, cx: &mut Context<Self>) {
+        match self.studio.page {
+            Page::Virtual => self.studio.device_tab = target,
+            Page::Images => self.studio.image_tab = target,
+        }
         self.ensure_studio_read(cx);
     }
 
@@ -449,10 +478,8 @@ impl Debugger {
                 self.studio.message = Some(Ok(message));
                 if creates && self.devices_view && attempted_in_dialog {
                     self.close_studio_dialog(false, window);
-                    self.studio.page = match op.target {
-                        Target::Android => Page::Virtual,
-                        Target::Ios => Page::Simulators,
-                    };
+                    self.studio.page = Page::Virtual;
+                    self.studio.device_tab = op.target;
                     // A previous search must not hide the newly created device.
                     self.studio
                         .search
@@ -484,23 +511,35 @@ impl Debugger {
         if self.studio.modal_open() || self.studio.pending.is_some() {
             return;
         }
-        let default_name = match &draft {
-            Draft::Create { target, item, .. } => Some(match target {
-                Target::Android => format!("{} phone", item.title),
-                Target::Ios => format!("{} · {}", item.profiles[0].name, item.title),
-            }),
+        let create = match &draft {
+            Draft::Create(draft) => Some(draft.target),
             _ => None,
         };
         self.studio.origin = window.focused(cx);
         self.studio.dialog_error = None;
         self.studio.dialog = Some(draft);
-        if let Some(name) = default_name {
-            self.studio.name.update(cx, |input, cx| {
-                input.set_value(name, window, cx);
-                input.focus(window, cx);
-            });
-        } else {
-            self.studio.dialog_focus.focus(window);
+        self.studio.dialog_focus.focus(window);
+        if let Some(target) = create {
+            self.studio.name = Studio::name_input(window, cx);
+            self.studio_read(Resource::Catalog(target), cx);
+        }
+    }
+
+    fn change_create_platform(
+        &mut self,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Draft::Create(draft)) = &mut self.studio.dialog
+            && draft.target != target
+            && self.studio.pending.is_none()
+        {
+            *draft = CreateDraft::new(target, None);
+            self.studio.dialog_error = None;
+            // Replace the edit state so undo cannot bring back the old platform's name.
+            self.studio.name = Studio::name_input(window, cx);
+            self.studio_read(Resource::Catalog(target), cx);
         }
     }
 
@@ -534,13 +573,25 @@ impl Debugger {
     ) -> bool {
         let key = &event.keystroke.key;
         if self.studio.modal_open() {
-            if key == "escape" {
+            if key == "enter"
+                && self
+                    .studio
+                    .name
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                // Consume Return before the single-line input's native text handler.
+                // Some platforms otherwise insert a newline after PressEnter propagates.
+                let modifiers = event.keystroke.modifiers;
+                if !modifiers.control && !modifiers.platform && !modifiers.alt && !modifiers.shift {
+                    self.submit_studio_dialog(window, cx);
+                }
+            } else if key == "escape" {
                 match &mut self.studio.dialog {
-                    Some(Draft::Create { profiles_open, .. }) if *profiles_open => {
-                        *profiles_open = false;
-                        self.studio
-                            .name
-                            .update(cx, |input, cx| input.focus(window, cx));
+                    Some(Draft::Create(draft)) if draft.options.is_some() => {
+                        draft.options = None;
+                        self.studio.dialog_focus.focus(window);
                     }
                     _ if self.studio.pending.is_none() => self.close_studio_dialog(true, window),
                     _ => {}
@@ -569,6 +620,15 @@ impl Debugger {
             self.studio
                 .search
                 .update(cx, |input, cx| input.focus(window, cx));
+        } else if key == "enter"
+            && self
+                .studio
+                .search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            // Filtering is immediate; don't insert Return into the single-line search.
         } else {
             return false;
         }
@@ -600,8 +660,8 @@ mod tests {
         ));
         assert!(matches!(
             read_provider(Resource::Devices(Target::Ios), ios.as_ref()),
-            Data::Devices(Ok(devices)) if devices.len() == 3
-                && devices.iter().all(|device| device.platform == Platform::Ios)
+            Data::Devices(Ok(inventory)) if inventory.devices.len() == 3
+                && inventory.devices.iter().all(|device| device.platform == Platform::Ios)
         ));
     }
 
@@ -614,14 +674,12 @@ mod tests {
             profile: item.profiles[1].id.clone(),
             name: "New name".into(),
         };
-        let draft = Draft::Create {
-            target: Target::Ios,
-            item,
-            profile: 1,
-            profiles_open: false,
-        };
+        let mut draft = CreateDraft::new(Target::Ios, Some(item.id));
+        draft.profile = Some(item.profiles[1].id.clone());
+        let draft = Draft::Create(draft);
         assert_eq!(draft.action("      "), None);
-        assert_eq!(draft.action(" New name "), Some((Target::Ios, expected)));
+        assert_eq!(draft.action(" New name "), None);
+        assert_eq!(draft.action("New name"), Some((Target::Ios, expected)));
     }
 
     #[::core::prelude::v1::test]

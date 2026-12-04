@@ -10,10 +10,9 @@ use self::avds::{Avd, Registration, Registrations, exists, provider};
 use crate::{
     device_backend::{
         ANDROID_LAUNCH_MESSAGE, android_avd_names, executable, find_emulator, spawn_android_avd,
-        valid_avd_name,
     },
     launcher::{DeviceId, LauncherError, Platform},
-    studio::{CatalogItem, Profile, StudioAction, StudioDevice, StudioDeviceState, StudioProvider},
+    studio::{CatalogItem, StudioAction, StudioDevice, StudioDeviceState, StudioProvider},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -252,7 +251,7 @@ impl StudioAndroid {
         catalog::images(&text, installed_only)
     }
 
-    fn profiles(&self, avdmanager: &Path) -> Result<Vec<Profile>, LauncherError> {
+    fn profiles(&self, avdmanager: &Path) -> Result<Vec<catalog::HardwareProfile>, LauncherError> {
         let mut command = self.command(avdmanager);
         command.args(["list", "device"]);
         let text = commands::output(
@@ -422,7 +421,7 @@ impl StudioAndroid {
     }
 
     fn create(&self, image: &str, profile: &str, name: &str) -> Result<String, LauncherError> {
-        if !valid_avd_name(name) || name.len() > 80 || !name.as_bytes()[0].is_ascii_alphanumeric() {
+        if !crate::studio::valid_device_name(&Platform::Android, name) {
             return Err(provider(
                 "Use a new AVD name starting with a letter or digit and containing only letters, digits, dots, underscores or hyphens",
             ));
@@ -442,9 +441,13 @@ impl StudioAndroid {
         {
             return Err(provider("The selected Android image is not installed"));
         }
-        if !self.profiles(&avdmanager)?.iter().any(|p| p.id == profile) {
+        if !self
+            .profiles(&avdmanager)?
+            .iter()
+            .any(|p| p.profile.id == profile && p.fits(image))
+        {
             return Err(provider(
-                "The selected Android hardware profile is no longer available",
+                "The selected Android hardware profile is no longer available for this system image",
             ));
         }
         let index_file = format!("{name}.ini");
@@ -587,7 +590,11 @@ impl StudioProvider for StudioAndroid {
                     installed,
                     can_download: !installed,
                     profiles: if installed {
-                        profiles.clone()
+                        profiles
+                            .iter()
+                            .filter(|profile| profile.fits(id))
+                            .map(|profile| profile.profile.clone())
+                            .collect()
                     } else {
                         Vec::new()
                     },
@@ -616,4 +623,4 @@ impl StudioProvider for StudioAndroid {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

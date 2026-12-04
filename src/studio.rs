@@ -91,6 +91,28 @@ pub enum StudioAction {
     },
 }
 
+/// Validate the editable name consistently in the form and at the tool boundary.
+pub(crate) fn valid_device_name(platform: &Platform, name: &str) -> bool {
+    match platform {
+        Platform::Android => {
+            name.len() <= 80
+                && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        }
+        Platform::Ios => {
+            !name.is_empty()
+                && name.len() <= 100
+                && name.trim() == name
+                && !name.starts_with('-')
+                && !name.contains(['/', '\\'])
+                && !matches!(name, "." | "..")
+                && !name.chars().any(char::is_control)
+        }
+    }
+}
+
 /// Independent Android and iOS provider slots. A slot without a configured
 /// provider is `Err(LauncherError::Unconfigured)`; do not use the other slot
 /// as a fallback. Other configuration errors are preserved as supplied.
@@ -101,6 +123,23 @@ pub struct StudioProviders {
 }
 
 impl StudioProviders {
+    /// Discover the debugger's first-party providers without querying either inventory.
+    /// A missing toolchain affects only its own slot.
+    pub fn local() -> Self {
+        #[cfg(unix)]
+        let android = crate::studio_android::StudioAndroid::from_env()
+            .map(|provider| Arc::new(provider) as Arc<dyn StudioProvider>);
+        #[cfg(not(unix))]
+        let android = Err(LauncherError::Unconfigured);
+        #[cfg(target_os = "macos")]
+        let ios =
+            Ok(Arc::new(crate::studio_ios::IosStudioProvider::from_env())
+                as Arc<dyn StudioProvider>);
+        #[cfg(not(target_os = "macos"))]
+        let ios = Err(LauncherError::Unconfigured);
+        Self::new(android, ios)
+    }
+
     pub fn new(
         android: Result<Arc<dyn StudioProvider>, LauncherError>,
         ios: Result<Arc<dyn StudioProvider>, LauncherError>,
