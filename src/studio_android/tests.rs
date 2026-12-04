@@ -1,7 +1,8 @@
 use super::*;
 use crate::studio::Profile;
 use serde_json::Value;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::sync::atomic::AtomicUsize;
 
 pub(crate) const IMAGE: &str = "system-images;android-35;google_apis;arm64-v8a";
@@ -145,6 +146,11 @@ impl Fixture {
             .collect()
     }
 
+    fn profile_output(&self, timeout: Duration) -> Result<String, LauncherError> {
+        let tool = self.studio.require_tool("avdmanager").unwrap();
+        commands::list_device_output(self.studio.command(&tool), Instant::now() + timeout)
+    }
+
     fn mutations(&self) -> Vec<Value> {
         self.calls()
             .into_iter()
@@ -272,6 +278,31 @@ fn only_a_unique_scoped_registration_and_listener_enable_stop() {
 }
 
 #[test]
+fn adb_stderr_contamination_invalidates_console_identity() {
+    let f = Fixture::new();
+    f.seed_running();
+    f.mode("adb-stderr");
+    let device = f.studio.inventory().unwrap().pop().unwrap();
+    assert_eq!(device.state, StudioDeviceState::Unknown);
+    assert!(!device.can_stop);
+    assert_eq!(
+        f.studio.perform(&StudioAction::Stop(device.id)),
+        Err(LauncherError::Provider(
+            "The Android console did not confirm the exact AVD ID".into()
+        ))
+    );
+    let calls = f.calls_for("adb");
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert_eq!(
+            call["args"],
+            serde_json::json!(["-s", "emulator-5554", "emu", "avd", "name"])
+        );
+    }
+    assert!(f.mutations().is_empty());
+}
+
+#[test]
 fn stop_refuses_same_name_in_another_root_even_if_the_index_points_outside() {
     let f = Fixture::new();
     let data = f.add_avd(&f.avds, "Pixel_Test");
@@ -352,10 +383,95 @@ fn catalog_preserves_exact_sdk_ids_and_distinguishes_installed_from_available() 
         serde_json::json!([format!("--sdk_root={}", f.sdk.display()), "--list",])
     );
     f.mode("bad-catalog");
-    assert!(f.studio.catalog().is_err());
+    assert_eq!(
+        f.studio.catalog().unwrap_err(),
+        LauncherError::Provider("Android SDK could not read its package catalog".into())
+    );
     f.mode("ambiguous-image");
     assert!(f.studio.catalog().is_err());
     assert!(f.mutations().is_empty());
+}
+
+#[test]
+fn catalog_and_create_require_valid_profile_stdout_and_successful_exit() {
+    for (mode, expected_error) in [
+        (
+            "profile-stdout-diagnostic",
+            Some(LauncherError::Protocol(
+                "Malformed or ambiguous Android hardware profiles".into(),
+            )),
+        ),
+        (
+            "profile-list-failed",
+            Some(LauncherError::Provider(
+                "Android hardware profile listing failed".into(),
+            )),
+        ),
+        ("profile-stderr-diagnostic", None),
+    ] {
+        let f = Fixture::new();
+        f.mode(mode);
+        let expected_calls = if expected_error.is_none() { 3 } else { 2 };
+        let target = f.expected_create_path();
+        let index = f.avds.join("New_Pixel.ini");
+        let catalog = f.studio.catalog();
+        let create = f
+            .studio
+            .perform(&Fixture::create_action(IMAGE, "Nexus 10", "New_Pixel"));
+        if let Some(expected) = expected_error {
+            assert_eq!(catalog.unwrap_err(), expected, "{mode}");
+            assert_eq!(create.unwrap_err(), expected, "{mode}");
+            assert!(!target.exists() && !index.exists(), "{mode}");
+            assert!(f.mutations().is_empty(), "{mode}");
+        } else {
+            let catalog = catalog.expect(mode);
+            let installed = catalog.iter().find(|row| row.id == IMAGE).unwrap();
+            assert!(installed.installed);
+            assert_eq!(
+                installed
+                    .profiles
+                    .iter()
+                    .map(|p| p.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["pixel_8", "Nexus 10"]
+            );
+            assert!(create.is_ok(), "{mode}: {create:?}");
+            assert_eq!(
+                fs::read_to_string(&index).unwrap(),
+                format!("path={}\n", target.display())
+            );
+            assert_eq!(
+                fs::read_to_string(target.join("config.ini")).unwrap(),
+                "image.sysdir.1=system-images/android-35/google_apis/arm64-v8a/\n"
+            );
+            let calls = f.mutations();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["tool"], "avdmanager");
+            assert_eq!(calls[0]["avds"], f.avds.to_str().unwrap());
+            assert_eq!(calls[0]["stdin"], "");
+            assert_eq!(
+                calls[0]["args"],
+                serde_json::json!([
+                    "create",
+                    "avd",
+                    "--name",
+                    "New_Pixel",
+                    "--package",
+                    IMAGE,
+                    "--device",
+                    "Nexus 10",
+                    "--path",
+                    target.to_str().unwrap(),
+                ])
+            );
+        }
+        let calls = f.calls_for("avdmanager");
+        assert_eq!(calls.len(), expected_calls);
+        for call in &calls[..2] {
+            assert_eq!(call["args"], serde_json::json!(["list", "device"]));
+            assert!(call["stdin"].is_null());
+        }
+    }
 }
 
 #[test]
@@ -527,6 +643,77 @@ fn bounded_tools_reap_timeouts_and_reject_excess_output() {
         ),
         Err(LauncherError::Protocol(_)),
     ));
+}
+
+#[test]
+fn split_profile_output_enforces_one_cap_across_both_pipes() {
+    let f = Fixture::new();
+    f.mode("profile-cap");
+    let stdout = f.profile_output(Duration::from_secs(5)).unwrap();
+    assert_eq!(stdout.len(), 1024 * 1024);
+    assert!(stdout.bytes().all(|b| b == 0));
+
+    f.mode("profile-over-cap");
+    assert_eq!(
+        f.profile_output(Duration::from_secs(5)),
+        Err(LauncherError::Protocol(
+            "Android SDK output too large".into()
+        ))
+    );
+}
+
+#[test]
+fn split_profile_output_times_out_after_stdout_eof_and_kills_the_group() {
+    let f = Fixture::new();
+    let witness_path = f.home.join("profile_stderr_witness");
+    assert!(
+        Command::new("/usr/bin/mkfifo")
+            .arg(&witness_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut witness = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&witness_path)
+        .unwrap();
+    f.mode("profile-stderr-held");
+    // Allow fixture startup under concurrent SDK tests, but return well before
+    // the stderr holder could close its descriptors on its own.
+    let started = Instant::now();
+    assert_eq!(
+        f.profile_output(Duration::from_secs(8)),
+        Err(LauncherError::Timeout),
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let leader = fs::read_to_string(f.home.join("profile_leader_pid"))
+        .unwrap()
+        .trim()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    // SAFETY: signal 0 probes only the recorded fixture leader.
+    assert_eq!(unsafe { libc::kill(leader, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+
+    // The descendant marked the FIFO and held it open along with stderr.
+    // EOF proves cleanup closed its descriptors, even if it is still a zombie.
+    let mut marker = [0];
+    witness.read_exact(&mut marker).unwrap();
+    assert_eq!(marker, [b'x']);
+    let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match witness.read(&mut marker) {
+            Ok(0) => break,
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < cleanup_deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => panic!("descendant's witness did not reach EOF: {result:?}"),
+        }
+    }
 }
 
 #[test]
