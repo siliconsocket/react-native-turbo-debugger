@@ -1,10 +1,10 @@
 //! Device Studio contract. The existing launcher is a separate API.
 //!
 //! Studio reads one platform at a time. The caller can show a failed read
-//! alongside usable results for the other platform. The vector-based read
-//! methods have no warning channel: warnings about missing or unreliable rows
-//! must become errors for the affected read, not an empty or partial success.
-//! Non-fatal informational warnings need not be displayed.
+//! alongside usable results for the other platform. Consumers that can show
+//! partial inventory use `inventory_with_warnings` and present its warnings
+//! alongside the usable rows. The vector-only read must not discard warnings
+//! to present a partial result as a complete success.
 
 use std::sync::Arc;
 
@@ -19,6 +19,14 @@ pub trait StudioProvider: Send + Sync {
     /// Returns current devices. An empty list means a successful empty read.
     fn inventory(&self) -> Result<Vec<StudioDevice>, LauncherError>;
 
+    /// Returns current usable devices and any inventory or capability warnings.
+    fn inventory_with_warnings(&self) -> Result<StudioInventory, LauncherError> {
+        Ok(StudioInventory {
+            devices: self.inventory()?,
+            warnings: Vec::new(),
+        })
+    }
+
     /// Returns available images. A platform without a catalog returns an empty list.
     fn catalog(&self) -> Result<Vec<CatalogItem>, LauncherError>;
 
@@ -27,6 +35,12 @@ pub trait StudioProvider: Send + Sync {
     /// An `Ok` message acknowledges the operation; it is not a replacement for
     /// refreshed inventory or catalog data. A timeout leaves the outcome unknown.
     fn perform(&self, action: &StudioAction) -> Result<String, LauncherError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudioInventory {
+    pub devices: Vec<StudioDevice>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

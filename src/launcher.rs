@@ -46,6 +46,7 @@ pub enum LauncherError {
     Protocol(String),
     Provider(String),
     Timeout,
+    ActionTimeout(&'static str),
 }
 
 impl fmt::Display for LauncherError {
@@ -59,6 +60,10 @@ impl fmt::Display for LauncherError {
             Self::Protocol(message) => write!(f, "launcher protocol error: {message}"),
             Self::Provider(message) => write!(f, "launcher provider error: {message}"),
             Self::Timeout => write!(f, "launcher request timed out"),
+            Self::ActionTimeout(action) => write!(
+                f,
+                "{action} timed out; the outcome is unknown. Refresh devices before retrying."
+            ),
         }
     }
 }

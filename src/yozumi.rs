@@ -15,7 +15,7 @@ use std::{
         fd::{AsFd, AsRawFd, BorrowedFd},
         unix::fs::PermissionsExt,
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -54,7 +54,7 @@ impl YozumiBackend {
         Self::from_config(env::var_os("RNTD_YOZUMI_BIN"))
     }
 
-    fn from_config(executable: Option<OsString>) -> Result<Option<Self>, LauncherError> {
+    pub(crate) fn from_config(executable: Option<OsString>) -> Result<Option<Self>, LauncherError> {
         let Some(executable) = executable.map(PathBuf::from) else {
             return Ok(None);
         };
@@ -77,8 +77,14 @@ impl YozumiBackend {
         }))
     }
 
-    fn connect(&self) -> Result<Mcp, LauncherError> {
-        let mut child = Mcp::spawn(&self.executable)?;
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn set_fixture_timeouts(&mut self, timeout: Duration) {
+        self.timeouts.initialize = timeout;
+        self.timeouts.start = timeout;
+    }
+
+    fn connect(&self, developer_dir: Option<&Path>) -> Result<Mcp, LauncherError> {
+        let mut child = Mcp::spawn(&self.executable, developer_dir)?;
         let deadline = Instant::now() + self.timeouts.initialize;
         let response = child.request(
             1,
@@ -104,11 +110,28 @@ impl YozumiBackend {
     }
 
     pub(crate) fn start_ios(&self, id: &DeviceId) -> Result<LaunchAck, LauncherError> {
-        self.start_checked(id, Some(Platform::Ios))
+        self.start_checked(id, Some(Platform::Ios), None, false)
     }
 
     pub(crate) fn list_ios(&self) -> Result<Inventory, LauncherError> {
-        self.inventory(&mut self.connect()?, true)
+        self.inventory(&mut self.connect(None)?, true)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn list_ios_for_studio(
+        &self,
+        developer_dir: Option<&Path>,
+    ) -> Result<Inventory, LauncherError> {
+        self.inventory(&mut self.connect(developer_dir)?, true)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn start_ios_for_studio(
+        &self,
+        id: &DeviceId,
+        developer_dir: Option<&Path>,
+    ) -> Result<LaunchAck, LauncherError> {
+        self.start_checked(id, Some(Platform::Ios), developer_dir, true)
     }
 
     fn inventory(&self, child: &mut Mcp, ios_only: bool) -> Result<Inventory, LauncherError> {
@@ -119,11 +142,11 @@ impl YozumiBackend {
 
 impl LauncherBackend for YozumiBackend {
     fn list_devices(&self) -> Result<Inventory, LauncherError> {
-        self.inventory(&mut self.connect()?, false)
+        self.inventory(&mut self.connect(None)?, false)
     }
 
     fn start_device(&self, id: &DeviceId) -> Result<LaunchAck, LauncherError> {
-        self.start_checked(id, None)
+        self.start_checked(id, None, None, false)
     }
 }
 
@@ -132,26 +155,36 @@ impl YozumiBackend {
         &self,
         id: &DeviceId,
         platform: Option<Platform>,
+        developer_dir: Option<&Path>,
+        studio: bool,
     ) -> Result<LaunchAck, LauncherError> {
         if !valid_id(&id.0) {
             return Err(LauncherError::Provider("Invalid Yozumi device ID".into()));
         }
         // Refresh inside this session; never launch by display name, list
         // index, a partial match, or an ambiguous provider response.
-        let mut child = self.connect()?;
-        if !self
-            .inventory(&mut child, platform == Some(Platform::Ios))?
+        let mut child = self.connect(developer_dir)?;
+        let inventory = self.inventory(&mut child, platform == Some(Platform::Ios))?;
+        let device = inventory
             .devices
             .iter()
-            .any(|device| {
+            .find(|device| {
                 device.id == *id && platform.as_ref().is_none_or(|p| &device.platform == p)
             })
-        {
+            .ok_or_else(|| {
+                LauncherError::Provider("The selected Yozumi device is no longer listed".into())
+            })?;
+        if studio && !matches!(device.state.as_deref(), Some("Shutdown" | "Booted")) {
             return Err(LauncherError::Provider(
-                "The selected Yozumi device is no longer listed".into(),
+                "The selected iOS simulator is not ready to start or open; refresh devices".into(),
             ));
         }
-        let text = child.call_tool(3, "start_device", json!({"id": id.0}), self.timeouts.start)?;
+        let text = child
+            .call_tool(3, "start_device", json!({"id": id.0}), self.timeouts.start)
+            .map_err(|error| match error {
+                LauncherError::Timeout if studio => LauncherError::ActionTimeout("iOS Start/Open"),
+                error => error,
+            })?;
         let ack: WireAck =
             serde_json::from_str(&text).map_err(|_| protocol("invalid start result"))?;
         if ack.id != id.0 || ack.message.trim().is_empty() {
@@ -290,8 +323,12 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn spawn(executable: &std::path::Path) -> Result<Self, LauncherError> {
-        let child = Command::new(executable)
+    fn spawn(executable: &Path, developer_dir: Option<&Path>) -> Result<Self, LauncherError> {
+        let mut command = Command::new(executable);
+        if let Some(path) = developer_dir {
+            command.env("DEVELOPER_DIR", path);
+        }
+        let child = command
             .arg("--mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

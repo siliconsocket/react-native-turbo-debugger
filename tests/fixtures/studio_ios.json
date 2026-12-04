@@ -1,0 +1,38 @@
+{
+  "devicetypes": [
+    {"identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16", "name": "iPhone 16"},
+    {"identifier": "com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro", "name": "iPad mini (A17 Pro)"},
+    {"identifier": "com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K", "name": "Apple TV 4K"}
+  ],
+  "runtimes": [
+    {
+      "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-18-1", "name": "iOS 18.1",
+      "version": "18.1", "isAvailable": true,
+      "supportedDeviceTypes": [{"identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16"}]
+    },
+    {
+      "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-17-5", "name": "iOS 17.5",
+      "version": "17.5", "isAvailable": false,
+      "supportedDeviceTypes": [{"identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16"}]
+    },
+    {
+      "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-18-0", "name": "iOS 18.0",
+      "version": "18.0", "isAvailable": true
+    },
+    {
+      "identifier": "com.apple.CoreSimulator.SimRuntime.tvOS-18-1", "name": "tvOS 18.1",
+      "version": "18.1", "isAvailable": true,
+      "supportedDeviceTypes": [{"identifier": "com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K"}]
+    }
+  ],
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-18-1": [
+      {"udid": "12AB4567-1234-5678-9012-1234567890AB", "name": "Matched phone", "state": "Booted", "isAvailable": true},
+      {"udid": "11111111-2222-3333-4444-555555555555", "name": "Other phone", "state": "Shutdown", "isAvailable": true},
+      {"udid": "11111111-2222-3333-4444-555555555556", "name": "Xcode-only phone", "state": "Booted", "isAvailable": true}
+    ],
+    "com.apple.CoreSimulator.SimRuntime.tvOS-18-1": [
+      {"udid": "11111111-2222-3333-4444-555555555557", "name": "TV", "state": "Booted", "isAvailable": true}
+    ]
+  }
+}
