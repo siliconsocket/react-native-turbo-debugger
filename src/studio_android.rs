@@ -252,13 +252,8 @@ impl StudioAndroid {
     }
 
     fn profiles(&self, avdmanager: &Path) -> Result<Vec<catalog::HardwareProfile>, LauncherError> {
-        let mut command = self.command(avdmanager);
-        command.args(["list", "device"]);
-        let text = commands::output(
-            command,
-            Instant::now() + SDK_READ,
-            "Android hardware profile listing failed",
-        )?;
+        let text =
+            commands::list_device_output(self.command(avdmanager), Instant::now() + SDK_READ)?;
         catalog::profiles(&text)
     }
 

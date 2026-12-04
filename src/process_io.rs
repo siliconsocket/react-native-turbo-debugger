@@ -38,15 +38,22 @@ pub(crate) fn poll(
     events: libc::c_short,
     deadline: Instant,
 ) -> Result<(), LauncherError> {
-    let mut entry = libc::pollfd {
+    let mut entries = [libc::pollfd {
         fd: fd.as_raw_fd(),
         events,
         revents: 0,
-    };
+    }];
+    poll_fds(&mut entries, deadline)
+}
+
+pub(crate) fn poll_fds(
+    entries: &mut [libc::pollfd],
+    deadline: Instant,
+) -> Result<(), LauncherError> {
     loop {
         let ms = remaining(deadline)?.as_millis().clamp(1, i32::MAX as u128) as i32;
-        // SAFETY: `entry` is an initialized pollfd for one open descriptor.
-        let result = unsafe { libc::poll(&mut entry, 1, ms) };
+        // SAFETY: `entries` is an initialized, writable array of pollfds.
+        let result = unsafe { libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, ms) };
         if result > 0 {
             return Ok(());
         }

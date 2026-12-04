@@ -81,11 +81,35 @@ case "$tool" in
         esac ;;
     avdmanager)
         if [ "$#" -eq 2 ] && [ "$1" = list ] && [ "$2" = device ]; then
+            diagnostic="Error: Missing devices.xml in the fixture system image"
+            case "$mode" in
+                profile-stdout-diagnostic) printf '%s\n' "$diagnostic" ;;
+                profile-stderr-diagnostic|profile-list-failed) printf '%s\n' "$diagnostic" >&2 ;;
+                profile-cap|profile-over-cap)
+                    (
+                        /bin/dd if=/dev/zero bs=65536 count=16 >&2 2>/dev/null
+                        if [ "$mode" = profile-over-cap ]; then printf 'x' >&2; fi
+                    ) &
+                    writer=$!
+                    /bin/dd if=/dev/zero bs=65536 count=16 2>/dev/null
+                    wait "$writer"
+                    exit 0 ;;
+                profile-stderr-held)
+                    exec 1>&-
+                    (
+                        exec 3>"$HOME/profile_stderr_witness"
+                        printf 'x' >&3
+                        exec /bin/sleep 30
+                    ) &
+                    printf '%s\n' "$$" > "$HOME/profile_leader_pid"
+                    exit 0 ;;
+            esac
             printf 'Available devices definitions:\nid: 0 or "pixel_8"\n    Name: Pixel 8\n    OEM : Google\n'
             if [ "$mode" != profile-removed ]; then
                 printf '%s\n' '---------' 'id: 1 or "Nexus 10"' '    Name: Nexus 10' '    OEM : Google'
             fi
             printf '%s\n' '---------' 'id: 2 or "tv_1080p"' '    Name: Android TV (1080p)' '    OEM : Google' '    Tag : android-tv'
+            if [ "$mode" = profile-list-failed ]; then exit 2; fi
         elif [ "$#" -eq 10 ] && [ "$1" = create ] && [ "$2" = avd ] &&
              [ "$3" = --name ] && [ "$4" = New_Pixel ] && [ "$5" = --package ] &&
              [ "$6" = "$installed" ] && [ "$7" = --device ] && [ "$8" = 'Nexus 10' ] &&
@@ -125,7 +149,8 @@ case "$tool" in
                 case "$mode" in
                     foreign-console) printf 'Not_Pixel\nOK\n' ;;
                     *) printf 'Pixel_Test\nOK\n' ;;
-                esac ;;
+                esac
+                if [ "$mode" = adb-stderr ]; then printf 'unexpected console diagnostic\n' >&2; fi ;;
             '-s emulator-5554 emu kill')
                 case "$mode" in
                     kill-ko) printf 'KO: authentication required\n' ;;
