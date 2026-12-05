@@ -157,14 +157,8 @@ impl CreateDraft {
 #[derive(Clone)]
 enum Draft {
     Create(CreateDraft),
-    Download {
-        target: Target,
-        item: CatalogItem,
-    },
-    Stop {
-        target: Target,
-        device: StudioDevice,
-    },
+    Download { target: Target, item: CatalogItem },
+    StopIos(StudioDevice),
 }
 
 impl Draft {
@@ -187,7 +181,7 @@ impl Draft {
             Self::Download { target, item } => {
                 Some((*target, StudioAction::Download(item.id.clone())))
             }
-            Self::Stop { target, device } => Some((*target, StudioAction::Stop(device.id.clone()))),
+            Self::StopIos(device) => Some((Target::Ios, StudioAction::Stop(device.id.clone()))),
         }
     }
 }
@@ -339,7 +333,7 @@ impl Studio {
                                         && row.state == StudioDeviceState::Running
                                         && row.can_start
                                 }
-                                StudioAction::Stop(_) => row.can_stop,
+                                StudioAction::Stop(_) => target == Target::Ios && row.can_stop,
                                 _ => false,
                             }
                     })

@@ -145,6 +145,7 @@ fn ios_open_from_a_stale_running_row_never_boots(cx: &mut TestAppContext) {
 fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestAppContext) {
     let android = AndroidFixture::new();
     android.seed_running();
+    android.seed_stopped();
     android.mode("record-state");
     let ios = IosFixture::new();
     ios.flag("record-state");
@@ -175,12 +176,9 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
     let call_count = android.calls().len();
     click(cx, "studio-refresh");
     assert_eq!(android.calls()[call_count]["args"], json!(["-list-avds"]));
-    click(cx, "studio-Android-stop-row-0");
-    click(cx, "studio-dialog-cancel");
-    assert!(!android.calls().iter().any(|call| call["args"][3] == "kill"));
-    click(cx, "studio-Android-stop-row-0");
-    click(cx, "studio-dialog-submit");
-    click(cx, "studio-Android-start-row-0");
+    assert!(cx.debug_bounds("studio-Android-stop-row-0").is_none());
+    assert!(cx.debug_bounds("studio-Android-start-row-0").is_none());
+    click(cx, "studio-Android-start-row-1");
     inspect(&view, cx, |s, _| {
         assert!(matches!(&s.studio.message, Some(Ok(s)) if s.contains("launch requested")));
     });
@@ -304,8 +302,7 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
         .collect();
     let mut actual: Vec<_> = mutating.iter().map(|row| row["args"].to_string()).collect();
     let mut expected: Vec<_> = [
-        json!(["-s", "emulator-5554", "emu", "kill"]),
-        json!(["-avd", "Pixel_Test"]),
+        json!(["-avd", "Pixel_Z_Stopped"]),
         json!([android.expected_sdk_arg(), "--install", DOWNLOADABLE]),
         json!([
             "create",

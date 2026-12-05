@@ -35,7 +35,7 @@ fn device(
             StudioDeviceState::Stopped
         },
         can_start: !running || target == Target::Ios,
-        can_stop: running,
+        can_stop: running && target == Target::Ios,
     }
 }
 
@@ -186,7 +186,7 @@ impl StudioProvider for Demo {
                     StudioDeviceState::Stopped
                 };
                 item.can_start = !start || self.target == Target::Ios;
-                item.can_stop = start;
+                item.can_stop = start && self.target == Target::Ios;
                 Ok(format!(
                     "Demo: {} is {}.",
                     item.name,
@@ -261,11 +261,19 @@ mod tests {
         let ios = providers.for_platform(&Platform::Ios).unwrap();
         let id = DeviceId("demo:1".into());
         android.perform(&StudioAction::Start(id.clone())).unwrap();
-        assert!(android.inventory().unwrap()[0].can_stop);
+        assert_eq!(
+            android.inventory().unwrap()[0].state,
+            StudioDeviceState::Running
+        );
+        assert!(!android.inventory().unwrap()[0].can_stop);
+        assert!(android.perform(&StudioAction::Stop(id.clone())).is_err());
         assert!(ios.inventory().unwrap()[0].can_stop);
         ios.perform(&StudioAction::Stop(id.clone())).unwrap();
         assert!(!ios.inventory().unwrap()[0].can_stop);
-        assert!(android.inventory().unwrap()[0].can_stop);
+        assert_eq!(
+            android.inventory().unwrap()[0].state,
+            StudioDeviceState::Running
+        );
         assert!(ios.perform(&StudioAction::Stop(id)).is_err());
     }
 

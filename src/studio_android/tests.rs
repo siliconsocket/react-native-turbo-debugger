@@ -81,6 +81,10 @@ impl Fixture {
         self.register(&self.avds.join("running"), "Pixel_Test", &data, 5554);
     }
 
+    pub(crate) fn seed_stopped(&self) {
+        self.add_avd(&self.avds, "Pixel_Z_Stopped");
+    }
+
     pub(crate) fn expected_create_path(&self) -> PathBuf {
         self.avds.join("New_Pixel.avd")
     }
@@ -242,39 +246,24 @@ fn rejects_stale_device_identity_and_duplicate_or_invalid_inventory() {
 }
 
 #[test]
-fn only_a_unique_scoped_registration_and_listener_enable_stop() {
+fn android_stop_rejects_running_and_unknown_devices_without_any_subprocess() {
     let f = Fixture::new();
-    let data = f.add_avd(&f.avds, "Pixel_Test");
-    f.register(&f.avds.join("running"), "Pixel_Test", &data, 5554);
+    f.seed_running();
     let device = f.studio.inventory().unwrap().pop().unwrap();
     assert_eq!(device.state, StudioDeviceState::Running);
-    assert!(device.can_stop);
     assert!(!device.can_start);
-    assert!(
-        f.studio
-            .perform(&StudioAction::Start(device.id.clone()))
-            .is_err()
-    );
-    assert!(f.studio.perform(&StudioAction::Stop(device.id)).is_ok());
-    let calls = f.calls_for("adb");
-    assert_eq!(calls.len(), 3); // inventory probe, fresh probe, Stop
-    for call in &calls[..2] {
+    assert!(!device.can_stop);
+    let before = f.calls();
+    for id in [device.id, DeviceId("not-in-inventory".into())] {
         assert_eq!(
-            call["args"],
-            serde_json::json!(["-s", "emulator-5554", "emu", "avd", "name"])
+            f.studio.perform(&StudioAction::Stop(id)),
+            Err(LauncherError::Provider(
+                "Android devices do not support Stop".into()
+            ))
         );
     }
-    assert_eq!(
-        calls[2]["args"],
-        serde_json::json!(["-s", "emulator-5554", "emu", "kill"])
-    );
-    assert_eq!(calls[2]["stdin"], "");
-    let proof = f.calls_for("lsof");
-    assert_eq!(proof.len(), 3);
-    assert_eq!(
-        proof[2]["args"],
-        serde_json::json!(["-nP", "-a", "-iTCP:5554", "-sTCP:LISTEN", "-Fp"])
-    );
+    assert_eq!(f.calls(), before);
+    assert!(f.mutations().is_empty());
 }
 
 #[test]
@@ -284,73 +273,43 @@ fn adb_stderr_contamination_invalidates_console_identity() {
     f.mode("adb-stderr");
     let device = f.studio.inventory().unwrap().pop().unwrap();
     assert_eq!(device.state, StudioDeviceState::Unknown);
-    assert!(!device.can_stop);
-    assert_eq!(
-        f.studio.perform(&StudioAction::Stop(device.id)),
-        Err(LauncherError::Provider(
-            "The Android console did not confirm the exact AVD ID".into()
-        ))
-    );
+    assert!(!device.can_start && !device.can_stop);
     let calls = f.calls_for("adb");
-    assert_eq!(calls.len(), 2);
-    for call in calls {
-        assert_eq!(
-            call["args"],
-            serde_json::json!(["-s", "emulator-5554", "emu", "avd", "name"])
-        );
-    }
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["args"],
+        serde_json::json!(["-s", "emulator-5554", "emu", "avd", "name"])
+    );
     assert!(f.mutations().is_empty());
 }
 
 #[test]
-fn stop_refuses_same_name_in_another_root_even_if_the_index_points_outside() {
-    let f = Fixture::new();
-    let data = f.add_avd(&f.avds, "Pixel_Test");
-    let foreign = f.add_avd(&f.home.join("unrelated avds"), "Pixel_Test");
-    f.register(&f.avds.join("running"), "Pixel_Test", &foreign, 5554);
-    let device = f.studio.inventory().unwrap().pop().unwrap();
-    assert_eq!(device.state, StudioDeviceState::Unknown);
-    assert!(!device.can_stop);
-    assert!(f.studio.perform(&StudioAction::Stop(device.id)).is_err());
-    fs::write(
-        f.avds.join("Pixel_Test.ini"),
-        format!("path={}\n", foreign.display()),
-    )
-    .unwrap();
-    fs::remove_dir_all(data).unwrap();
-    let device = f.studio.inventory().unwrap().pop().unwrap();
-    assert!(!device.can_stop);
-    assert!(f.studio.perform(&StudioAction::Stop(device.id)).is_err());
-    assert!(f.calls_for("adb").is_empty());
-    assert!(f.mutations().is_empty());
-}
-
-#[test]
-fn stop_refuses_ambiguity_or_a_target_that_changes_during_revalidation() {
+fn inventory_never_attaches_a_foreign_or_ambiguous_registration() {
     let mut f = Fixture::new();
     let data = f.add_avd(&f.avds, "Pixel_Test");
+    let foreign = f.add_avd(&f.home.join("unrelated avds"), "Pixel_Test");
     let dir = f.avds.join("running");
+    f.register(&dir, "Pixel_Test", &foreign, 5554);
+    assert_eq!(
+        f.studio.inventory().unwrap()[0].state,
+        StudioDeviceState::Unknown
+    );
+    assert!(f.calls_for("adb").is_empty());
+
     f.register(&dir, "Pixel_Test", &data, 5554);
-    let id = f.studio.inventory().unwrap()[0].id.clone();
+    for mode in ["duplicate-listener", "foreign-console"] {
+        f.mode(mode);
+        let device = f.studio.inventory().unwrap().pop().unwrap();
+        assert_eq!(device.state, StudioDeviceState::Unknown, "{mode}");
+        assert!(!device.can_start && !device.can_stop);
+    }
     let second = f.home.join("other registrations");
     f.studio.registrations.push(second.clone());
     f.register(&second, "Pixel_Test", &data, 5556);
-    assert!(f.studio.perform(&StudioAction::Stop(id.clone())).is_err());
-    f.register(&second, "Unrelated", &f.home, 5554);
-    assert!(f.studio.perform(&StudioAction::Stop(id.clone())).is_err());
-    fs::remove_dir_all(second).unwrap();
-    for mode in ["duplicate-listener", "foreign-console", "rebind"] {
-        f.mode(mode);
-        assert!(
-            f.studio.perform(&StudioAction::Stop(id.clone())).is_err(),
-            "{mode}"
-        );
-    }
+    let device = f.studio.inventory().unwrap().pop().unwrap();
+    assert_eq!(device.state, StudioDeviceState::Unknown);
+    assert!(!device.can_start && !device.can_stop);
     assert!(f.mutations().is_empty());
-    f.register(&dir, "Pixel_Test", &data, 5554);
-    f.mode("kill-ko");
-    assert!(f.studio.perform(&StudioAction::Stop(id)).is_err());
-    assert_eq!(f.mutations().len(), 1); // actual console refusal, not a success
 }
 
 #[test]

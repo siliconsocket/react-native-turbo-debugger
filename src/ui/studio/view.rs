@@ -477,14 +477,14 @@ impl Debugger {
                 }
             };
             let actions_enabled = !self.studio.modal_open();
-            let stop = StudioAction::Stop(id.clone());
             let mut actions =
                 row()
                     .flex_none()
                     .justify_end()
                     .gap_2()
                     .w(px(if android { 82. } else { 146. }));
-            if device.can_stop || (android && device.state == StudioDeviceState::Running) {
+            if !android && device.can_stop {
+                let stop = StudioAction::Stop(id.clone());
                 let device = device.clone();
                 actions = actions.child(
                     control(
@@ -494,20 +494,13 @@ impl Debugger {
                         actions_enabled && self.studio.can_act(target, &stop),
                         cx,
                         move |s, window, cx| {
-                            s.open_studio_dialog(
-                                Draft::Stop {
-                                    target,
-                                    device: device.clone(),
-                                },
-                                window,
-                                cx,
-                            )
+                            s.open_studio_dialog(Draft::StopIos(device.clone()), window, cx)
                         },
                     )
                     .debug_selector(|| format!("studio-{}-stop-row-{index}", target.label())),
                 );
             }
-            if !android || !device.can_stop && device.state != StudioDeviceState::Running {
+            if !android || device.state != StudioDeviceState::Running {
                 let (key, label, action) = if !android && device.state == StudioDeviceState::Running
                 {
                     ("open", "Open", StudioAction::Open(id.clone()))
@@ -707,7 +700,7 @@ impl Debugger {
                     .child(div().child(format!("Download {} ({})?", item.title, item.detail)))
                     .child(muted("System images can use several GB of disk space."));
             }
-            Draft::Stop { device, .. } => {
+            Draft::StopIos(device) => {
                 title_text = "Stop device";
                 submit = "Stop device";
                 form = form

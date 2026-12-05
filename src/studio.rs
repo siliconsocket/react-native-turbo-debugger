@@ -213,8 +213,8 @@ mod tests {
 
     #[test]
     fn platform_slots_keep_equal_device_ids_and_actions_separate() {
-        let android_device = device(Platform::Android, StudioDeviceState::Running);
-        let ios_device = device(Platform::Ios, StudioDeviceState::Stopped);
+        let android_device = device(Platform::Android, StudioDeviceState::Stopped);
+        let ios_device = device(Platform::Ios, StudioDeviceState::Running);
         let android = Arc::new(FakeProvider::with_inventory(Ok(vec![
             android_device.clone(),
         ])));
@@ -222,16 +222,16 @@ mod tests {
         let providers = StudioProviders::new(Ok(android.clone()), Ok(ios.clone()));
         let android_provider = providers.for_platform(&Platform::Android).unwrap();
         let ios_provider = providers.for_platform(&Platform::Ios).unwrap();
-        let stop = StudioAction::Stop(android_device.id.clone());
-        let start = StudioAction::Start(ios_device.id.clone());
+        let start = StudioAction::Start(android_device.id.clone());
+        let stop = StudioAction::Stop(ios_device.id.clone());
 
         assert_eq!(android_device.id, ios_device.id);
         assert_eq!(android_provider.inventory().unwrap(), [android_device]);
         assert_eq!(ios_provider.inventory().unwrap(), [ios_device]);
-        assert_eq!(android_provider.perform(&stop).unwrap(), "acknowledged");
-        assert_eq!(ios_provider.perform(&start).unwrap(), "acknowledged");
-        assert_eq!(*android.actions.lock().unwrap(), [stop]);
-        assert_eq!(*ios.actions.lock().unwrap(), [start]);
+        assert_eq!(android_provider.perform(&start).unwrap(), "acknowledged");
+        assert_eq!(ios_provider.perform(&stop).unwrap(), "acknowledged");
+        assert_eq!(*android.actions.lock().unwrap(), [start]);
+        assert_eq!(*ios.actions.lock().unwrap(), [stop]);
     }
 
     #[test]

@@ -37,7 +37,7 @@ case "$tool" in
                         printf '%s\n' "${name%.ini}"
                     done ;;
             esac
-        elif [ "$#" -eq 2 ] && [ "$1" = '-avd' ] && [ "$2" = 'Pixel_Test' ]; then
+        elif [ "$#" -eq 2 ] && [ "$1" = '-avd' ] && { [ "$2" = 'Pixel_Test' ] || [ "$2" = 'Pixel_Z_Stopped' ]; }; then
             if [ "$mode" = hold ]; then exec /bin/sleep 5; fi
         else
             exit 2

@@ -1,6 +1,5 @@
 //! Device Studio adapter for the same local Android SDK used by the launcher.
-//! Runtime ownership is independent of AVD names: stopping requires the SDK's
-//! live registration, the indexed AVD directory, and a unique local console.
+//! Verify live registration and console identity before reporting an AVD as running.
 
 mod avds;
 mod catalog;
@@ -364,36 +363,6 @@ impl StudioAndroid {
         Ok(ANDROID_LAUNCH_MESSAGE.into())
     }
 
-    fn stop(&self, id: &DeviceId) -> Result<String, LauncherError> {
-        let avd = self.selected_avd(id)?;
-        let deadline = Instant::now() + CONSOLE;
-        let registrations = Registrations::read(&self.registrations)?;
-        let row = registrations
-            .matching(&avd)?
-            .ok_or_else(|| provider("No verifiable running emulator for this Android AVD root"))?;
-        self.verify_console(&avd, row, deadline)?;
-
-        // The name probe and Stop are separate adb invocations. Recheck both
-        // registration and listening process immediately before Stop.
-        let current = Registrations::read(&self.registrations)?;
-        let indexed = Avd::read(avd.name.clone(), &self.roots, self.sdk.as_deref())?;
-        if indexed.id != avd.id || current.matching(&indexed)? != Some(row) {
-            return Err(provider(
-                "The running Android emulator changed; refresh Devices",
-            ));
-        }
-        self.listener(row, deadline)?;
-        let mut command = self.adb_console(row)?;
-        command.arg("kill");
-        let reply = commands::output(command, deadline, "Android stop could not be confirmed")?;
-        if reply.trim() != "OK: killing emulator, bye bye" {
-            return Err(provider(
-                "Android emulator console did not acknowledge Stop",
-            ));
-        }
-        Ok("Android emulator stop requested; refresh Devices to check its state".into())
-    }
-
     fn download(&self, id: &str) -> Result<String, LauncherError> {
         if catalog::image_parts(id).is_none() {
             return Err(provider("Invalid Android system image ID"));
@@ -534,21 +503,20 @@ impl StudioProvider for StudioAndroid {
         avds.into_iter()
             .map(|avd| {
                 use StudioDeviceState::{Busy, Running, Stopped, Unknown};
-                let (state, can_start, can_stop) =
-                    match registrations.as_ref().map(|r| r.matching(&avd)) {
-                        Ok(Ok(Some(row))) if self.verify_console(&avd, row, deadline).is_ok() => {
-                            (Running, false, true)
-                        }
-                        _ if self.is_starting(&avd.name)? => (Busy, false, false),
-                        _ if avd.locked => (Unknown, false, false),
-                        Ok(Ok(None))
-                            if avd.scoped && registrations.as_ref().is_ok_and(|r| r.observed) =>
-                        {
-                            (Stopped, true, false)
-                        }
-                        Ok(Ok(None)) => (Unknown, true, false),
-                        _ => (Unknown, false, false),
-                    };
+                let (state, can_start) = match registrations.as_ref().map(|r| r.matching(&avd)) {
+                    Ok(Ok(Some(row))) if self.verify_console(&avd, row, deadline).is_ok() => {
+                        (Running, false)
+                    }
+                    _ if self.is_starting(&avd.name)? => (Busy, false),
+                    _ if avd.locked => (Unknown, false),
+                    Ok(Ok(None))
+                        if avd.scoped && registrations.as_ref().is_ok_and(|r| r.observed) =>
+                    {
+                        (Stopped, true)
+                    }
+                    Ok(Ok(None)) => (Unknown, true),
+                    _ => (Unknown, false),
+                };
                 Ok(StudioDevice {
                     id: avd.id,
                     name: avd.name,
@@ -557,7 +525,7 @@ impl StudioProvider for StudioAndroid {
                     detail: avd.detail,
                     state,
                     can_start,
-                    can_stop,
+                    can_stop: false,
                 })
             })
             .collect()
@@ -607,7 +575,7 @@ impl StudioProvider for StudioAndroid {
         match action {
             StudioAction::Start(id) => self.start(id),
             StudioAction::Open(_) => Err(provider("Android devices do not support Open")),
-            StudioAction::Stop(id) => self.stop(id),
+            StudioAction::Stop(_) => Err(provider("Android devices do not support Stop")),
             StudioAction::Download(id) => self.download(id),
             StudioAction::Create {
                 image,

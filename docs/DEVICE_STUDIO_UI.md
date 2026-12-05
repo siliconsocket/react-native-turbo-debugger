@@ -11,7 +11,7 @@ form's platform clears the image, profile, and name and reloads the chosen
 platform's catalog. Only installed images/runtimes with compatible choices are
 offered. Confirmation revalidates the chosen IDs with the provider; success
 refreshes Virtual devices on the platform that created the device. Cancel makes
-no changes. Stop and Android image download also require confirmation.
+no changes. iOS Stop and Android image download also require confirmation.
 
 ## Provider limits
 
@@ -21,9 +21,9 @@ no changes. Stop and Android image download also require confirmation.
   Android Studio. Creation needs an existing, unambiguous AVD home and does not
   overwrite an existing AVD. The form filters profiles by image family; the
   Android tools remain the final authority on whether a package and profile
-  can be used together. Stop is disabled unless the AVD registration and
-  local console ownership can be confirmed. An unknown state is not the same as
-  stopped.
+  can be used together. Stop Android emulators from Android Studio. The debugger
+  verifies AVD registration and console identity before showing Running. An
+  unknown state is not the same as stopped.
 - iOS pins the resolved Xcode location for the debugger session. Restart the
   debugger after changing Xcode selection. Only iOS simulators are shown. Start
   requests a boot for the selected available UUID; Open hands the selected UUID
@@ -47,7 +47,7 @@ cargo clippy --locked --all-targets -- -D warnings
 
 The GPUI fixture drives the actual debugger window tree with the Android and
 iOS adapters pointed at disposable command recorders. It checks both tabs of
-each view, search/refresh, Android Start/Stop/Download/Create, iOS
+each view, search/refresh, Android Start/Download/Create, iOS
 Start/Open/Stop/Create, cancel, stale profiles, cross-platform form resets,
 exact action arguments, refreshed target inventories, and capture navigation.
 The command fixtures never invoke actual platform tools. Headless coverage
@@ -72,8 +72,8 @@ RNTD_LIVE=0 RNTD_STUDIO_DEMO=1 RNTD_SIZE=1024x700 cargo run --locked
    previous choices and typed name are gone. Use an installed image/runtime,
    select a compatible profile/model, edit the name and verify Cancel/Escape.
    Repeat and confirm with a unique demo name. Capture the resulting inventory.
-3. Open a running demo simulator; try Start, Stop, and Android Download in
-   the demo and check the updated rows. Capture one confirmation with the
+3. Verify that a running Android demo emulator offers no Stop. Try Android
+   Start and Download, then iOS Start, Open and Stop. Check the updated rows. Capture one confirmation with the
    cancel and confirm buttons visible. Command+F, search, and Escape must
    remain usable. Use Command+1 and Command+2 to return to capture views; append
    a demo event while paused, resume, and verify inspection still works.
