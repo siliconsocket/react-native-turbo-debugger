@@ -26,9 +26,10 @@ no changes. iOS Stop and Android image download also require confirmation.
   unknown state is not the same as stopped.
 - iOS pins the resolved Xcode location for the debugger session. Restart the
   debugger after changing Xcode selection. Only iOS simulators are shown. Start
-  requests a boot for the selected available UUID; Open hands the selected UUID
-  to that Xcode's Simulator app. Launch acknowledgement does not prove the
-  requested window is foreground, particularly if Simulator is already open.
+  requests a boot for the selected available UUID. The debugger does not launch
+  Simulator or offer per-device Open because it cannot reliably select the
+  requested window in an already-running Simulator. To view a device, choose
+  **Xcode → Open Developer Tool → Simulator**, then select it in Simulator.
   Stop targets an available, currently booted UUID. Creation uses only available
   runtimes and model compatibility reported by Xcode. Get additional runtimes in
   Xcode Settings → Components. No runtime download, cloning, erasure, or deletion
@@ -47,8 +48,8 @@ cargo clippy --locked --all-targets -- -D warnings
 
 The GPUI fixture drives the actual debugger window tree with the Android and
 iOS adapters pointed at disposable command recorders. It checks both tabs of
-each view, search/refresh, Android Start/Download/Create, iOS
-Start/Open/Stop/Create, cancel, stale profiles, cross-platform form resets,
+each view, search/refresh, Android Start/Download/Create, iOS Start/Stop/Create,
+absence of per-device Open, cancel, stale profiles, cross-platform form resets,
 exact action arguments, refreshed target inventories, and capture navigation.
 The command fixtures never invoke actual platform tools. Headless coverage
 does not establish native rendering, real SDK compatibility, or device readiness.
@@ -73,7 +74,8 @@ RNTD_LIVE=0 RNTD_STUDIO_DEMO=1 RNTD_SIZE=1024x700 cargo run --locked
    select a compatible profile/model, edit the name and verify Cancel/Escape.
    Repeat and confirm with a unique demo name. Capture the resulting inventory.
 3. Verify that a running Android demo emulator offers no Stop. Try Android
-   Start and Download, then iOS Start, Open and Stop. Check the updated rows. Capture one confirmation with the
+   Start and Download, then iOS Start and Stop. Verify that running iOS rows offer
+   Stop but not Open. Check the updated rows. Capture one confirmation with the
    cancel and confirm buttons visible. Command+F, search, and Escape must
    remain usable. Use Command+1 and Command+2 to return to capture views; append
    a demo event while paused, resume, and verify inspection still works.

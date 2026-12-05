@@ -51,7 +51,7 @@ pub struct StudioDevice {
     pub system: String,
     pub detail: String,
     pub state: StudioDeviceState,
-    /// Enables Start, or Open for an already running iOS simulator.
+    /// Enables Start for a stopped device.
     pub can_start: bool,
     pub can_stop: bool,
 }
@@ -83,7 +83,7 @@ pub struct Profile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StudioAction {
     Start(DeviceId),
-    /// Open an already-running device without starting it.
+    /// Legacy per-device Open request. The built-in providers reject it.
     Open(DeviceId),
     Stop(DeviceId),
     Download(String),

@@ -202,7 +202,7 @@ impl Operation {
     fn progress(&self) -> &'static str {
         match self.action {
             StudioAction::Start(_) => "Starting device…",
-            StudioAction::Open(_) => "Opening simulator…",
+            StudioAction::Open(_) => "Per-device Open unavailable",
             StudioAction::Stop(_) => "Stopping device…",
             StudioAction::Download(_) => "Downloading system image…",
             StudioAction::Create { .. } => "Creating virtual device…",
@@ -319,7 +319,8 @@ impl Studio {
             return false;
         }
         match action {
-            StudioAction::Start(id) | StudioAction::Open(id) | StudioAction::Stop(id) => library
+            StudioAction::Open(_) => false,
+            StudioAction::Start(id) | StudioAction::Stop(id) => library
                 .devices
                 .as_ref()
                 .and_then(|result| result.as_ref().ok())
@@ -328,11 +329,6 @@ impl Studio {
                         row.id == *id
                             && match action {
                                 StudioAction::Start(_) => row.can_start,
-                                StudioAction::Open(_) => {
-                                    target == Target::Ios
-                                        && row.state == StudioDeviceState::Running
-                                        && row.can_start
-                                }
                                 StudioAction::Stop(_) => target == Target::Ios && row.can_stop,
                                 _ => false,
                             }

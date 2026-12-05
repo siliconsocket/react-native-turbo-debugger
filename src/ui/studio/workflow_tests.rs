@@ -2,7 +2,8 @@
 //! provider adapters pointed exclusively at subprocess recorders.
 use super::{Draft, Resource, Target};
 use crate::{
-    studio::{StudioDeviceState, StudioProviders},
+    launcher::DeviceId,
+    studio::{StudioAction, StudioDeviceState, StudioProviders},
     studio_android::tests::{DOWNLOADABLE, Fixture as AndroidFixture, IMAGE},
     studio_ios::tests::{BOOTED, Fixture as IosFixture, IOS, PHONE, SHUTDOWN},
     ui::Debugger,
@@ -104,7 +105,7 @@ fn open_workspace(
 }
 
 #[gpui::test]
-fn ios_open_from_a_stale_running_row_never_boots(cx: &mut TestAppContext) {
+fn ios_has_no_per_device_open_and_stale_start_does_not_launch(cx: &mut TestAppContext) {
     let ios = IosFixture::new();
     let providers = StudioProviders::new(
         Err(crate::launcher::LauncherError::Unconfigured),
@@ -114,6 +115,16 @@ fn ios_open_from_a_stale_running_row_never_boots(cx: &mut TestAppContext) {
     click(cx, "devices");
     click(cx, "studio-tab-iOS");
     target(&view, cx, Resource::Devices(Target::Ios));
+    assert!(cx.debug_bounds("studio-ios-manual-open").is_some());
+    assert!(cx.debug_bounds("studio-iOS-open-row-0").is_none());
+    assert!(cx.debug_bounds("studio-iOS-start-row-0").is_none());
+    assert!(cx.debug_bounds("studio-iOS-stop-row-0").is_some());
+    inspect(&view, cx, |s, _| {
+        assert!(
+            !s.studio
+                .can_act(Target::Ios, &StudioAction::Open(DeviceId(BOOTED.into())))
+        );
+    });
     let device_state = |s: &Debugger, _: &App| {
         s.studio
             .ios
@@ -124,21 +135,27 @@ fn ios_open_from_a_stale_running_row_never_boots(cx: &mut TestAppContext) {
             .unwrap()
             .devices
             .iter()
-            .find(|row| row.id.0 == BOOTED)
+            .find(|row| row.id.0 == SHUTDOWN)
             .unwrap()
             .state
     };
-    assert_eq!(inspect(&view, cx, device_state), StudioDeviceState::Running);
-    ios.shut_down_booted_simulator(); // Change the provider after the row renders.
-    click(cx, "studio-iOS-open-row-0");
+    assert_eq!(inspect(&view, cx, device_state), StudioDeviceState::Stopped);
+    ios.mark_stopped_simulator_booted(); // Change the provider after the row renders.
+    click(cx, "studio-iOS-start-row-1");
 
     ios.assert_launches(&[]);
     target(&view, cx, Resource::Devices(Target::Ios));
     inspect(&view, cx, |s, _| {
-        assert!(matches!(&s.studio.message, Some(Err(s)) if s.contains("not booted")));
+        assert!(matches!(&s.studio.message, Some(Err(s)) if s.contains("not stopped")));
+        // GPUI 0.2.2 retains debug bounds for controls from earlier frames.
+        assert!(
+            !s.studio
+                .can_act(Target::Ios, &StudioAction::Start(DeviceId(SHUTDOWN.into())))
+        );
     });
-    assert_eq!(inspect(&view, cx, device_state), StudioDeviceState::Stopped);
-    assert!(cx.debug_bounds("studio-iOS-start-row-0").is_some());
+    assert_eq!(inspect(&view, cx, device_state), StudioDeviceState::Running);
+    assert!(cx.debug_bounds("studio-iOS-stop-row-1").is_some());
+    assert!(cx.debug_bounds("studio-iOS-open-row-1").is_none());
 }
 
 #[gpui::test]
@@ -231,16 +248,18 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
     target(&view, cx, Resource::Devices(Target::Android));
     click(cx, "studio-tab-iOS");
     target(&view, cx, Resource::Devices(Target::Ios));
-    click(cx, "studio-iOS-start-row-1"); // Start a stopped simulator, then Open it.
-    click(cx, "studio-iOS-open-row-1");
+    click(cx, "studio-iOS-start-row-1");
+    inspect(&view, cx, |s, _| {
+        assert!(matches!(&s.studio.message, Some(Ok(s)) if s.contains("boot requested")));
+    });
+    assert!(cx.debug_bounds("studio-iOS-open-row-1").is_none());
+    assert!(cx.debug_bounds("studio-iOS-stop-row-1").is_some());
     click(cx, "studio-iOS-stop-row-0");
     cx.simulate_keystrokes("escape");
     click(cx, "studio-iOS-stop-row-0");
     click(cx, "studio-dialog-submit");
     ios.assert_launches(&[
         json!(["simctl", "boot", SHUTDOWN]),
-        ios.open_call(SHUTDOWN),
-        ios.open_call(SHUTDOWN),
         json!(["simctl", "shutdown", BOOTED]),
     ]);
 
@@ -276,8 +295,6 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
     inventory_contains(&view, cx, "QA phone");
     ios.assert_launches(&[
         json!(["simctl", "boot", SHUTDOWN]),
-        ios.open_call(SHUTDOWN),
-        ios.open_call(SHUTDOWN),
         json!(["simctl", "shutdown", BOOTED]),
         json!(["simctl", "create", "QA phone", PHONE, IOS]),
     ]);

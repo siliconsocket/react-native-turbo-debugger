@@ -69,14 +69,5 @@ elif len(args) == 5 and args[:2] == ["simctl", "create"]:
     if flag("record-state"):
         update_devices(lambda rows: rows.append(dict(udid=new_id, name=args[2], state="Shutdown", isAvailable=True)))
     print(device if flag("reused-uuid") else new_id)
-elif len(args) == 5 and args[:4] == [
-    "-a", str(Path(context) / "Applications" / "Simulator.app"), "--args", "-CurrentDeviceUDID"
-]:
-    assert args[-1] in (device, other)
-    if flag("open-timeout"):
-        os.close(sys.stdout.fileno())  # still running after stdout reaches EOF
-        stall()
-    if flag("open-error"):
-        sys.exit(1)
 else:
     raise AssertionError(f"unexpected fixture invocation: {args}")
