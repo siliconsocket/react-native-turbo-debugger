@@ -805,7 +805,16 @@ impl Debugger {
             return form.child(muted("Checking installed images and compatible devices…"));
         }
         if let Some(Err(error)) = catalog {
-            return form.child(div().text_color(color("error")).child(error.to_string()));
+            return form
+                .child(div().text_color(color("error")).child(error.to_string()))
+                .child(control(
+                    "studio-create-refresh-catalog",
+                    "Retry catalog refresh",
+                    false,
+                    !pending,
+                    cx,
+                    move |s, _, cx| s.studio_read(Resource::Catalog(target), cx),
+                ));
         }
         if images.is_empty() {
             return form.child(muted(if android {

@@ -47,6 +47,9 @@ case "$tool" in
         case "$2" in
             --list|--list_installed)
                 [ "$#" -eq 2 ]
+                if [ "$2" = --list ] && [ "$mode" = profile-removed-catalog-error ]; then
+                    exit 2
+                fi
                 if [ "$mode" = bad-catalog ]; then
                     printf 'Warning: Failed to download any source lists!\n' >&2
                 fi
@@ -105,9 +108,10 @@ case "$tool" in
                     exit 0 ;;
             esac
             printf 'Available devices definitions:\nid: 0 or "pixel_8"\n    Name: Pixel 8\n    OEM : Google\n'
-            if [ "$mode" != profile-removed ]; then
-                printf '%s\n' '---------' 'id: 1 or "Nexus 10"' '    Name: Nexus 10' '    OEM : Google'
-            fi
+            case "$mode" in
+                profile-removed|profile-removed-catalog-error) ;;
+                *) printf '%s\n' '---------' 'id: 1 or "Nexus 10"' '    Name: Nexus 10' '    OEM : Google' ;;
+            esac
             printf '%s\n' '---------' 'id: 2 or "tv_1080p"' '    Name: Android TV (1080p)' '    OEM : Google' '    Tag : android-tv'
             if [ "$mode" = profile-list-failed ]; then exit 2; fi
         elif [ "$#" -eq 10 ] && [ "$1" = create ] && [ "$2" = avd ] &&

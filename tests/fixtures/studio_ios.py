@@ -63,7 +63,10 @@ elif args == ["simctl", "shutdown", device]:
     if flag("record-state"):
         update_devices(lambda rows: next(row for row in rows if row["udid"] == device).update(state="Shutdown"))
 elif len(args) == 5 and args[:2] == ["simctl", "create"]:
-    assert args[3:] == ["com.apple.CoreSimulator.SimDeviceType.iPhone-16", runtime]
+    snapshot = json.loads((root / "inventory").read_text())
+    current = next(row for row in snapshot["runtimes"] if row["identifier"] == runtime)
+    assert args[4] == runtime
+    assert {"identifier": args[3]} in current["supportedDeviceTypes"]
     if flag("create-timeout"):
         stall()
     if flag("record-state"):
