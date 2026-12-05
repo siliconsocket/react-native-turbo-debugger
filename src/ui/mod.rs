@@ -264,6 +264,7 @@ impl Debugger {
 }
 impl Render for Debugger {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.defer_studio_focus_check(window, cx);
         self.capture.reconcile_action(self.state_sources);
         let width = f32::from(window.viewport_size().width);
         let rail = width < 1280.;

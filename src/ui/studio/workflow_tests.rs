@@ -495,6 +495,138 @@ fn catalog_error_retry_shortcuts_after_settling(cx: &mut TestAppContext) {
     error_retry_shortcuts(cx, true);
 }
 
+enum CatalogOpener {
+    Restored,
+    Removed,
+    RemovedWithNewerSearchFocus,
+}
+
+fn check_catalog_opener_after_refresh(cx: &mut TestAppContext, case: CatalogOpener) {
+    let ios = IosFixture::new();
+    let providers = StudioProviders::new(
+        Err(crate::launcher::LauncherError::Unconfigured),
+        Ok(Arc::new(ios.connected_provider())),
+    );
+    let (view, cx) = open_workspace(cx, providers);
+    click(cx, "devices");
+    click(cx, "System images");
+    click(cx, "studio-tab-iOS");
+    let resource = Resource::Catalog(Target::Ios);
+    target(&view, cx, resource);
+    let (position, opener) = mouse_down(
+        cx,
+        "studio-iOS-image-com.apple.CoreSimulator.SimRuntime.iOS-18-1",
+    );
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+    inspect(&view, cx, |s, _| {
+        assert_eq!(s.studio.origin.as_ref(), Some(&opener));
+        let Some(Draft::Create(draft)) = &s.studio.dialog else {
+            panic!("expected Create from the catalog row");
+        };
+        assert_eq!(draft.image.as_deref(), Some(IOS));
+    });
+    click(cx, "studio-profiles");
+    click(
+        cx,
+        "studio-create-profile-com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+    );
+    cx.simulate_input("QA phone");
+    let restored = matches!(case, CatalogOpener::Restored);
+    let newer_search_focus = matches!(case, CatalogOpener::RemovedWithNewerSearchFocus);
+    if restored {
+        ios.replace_phone_with_tablet(); // Same row, different compatible model.
+    } else {
+        ios.remove_ios_models(); // The row loses its Create control.
+    }
+    let lists_before_submit = ios.list_call_count();
+    cx.simulate_keystrokes("enter");
+    assert_eq!(ios.list_call_count(), lists_before_submit + 3); // Revalidation, catalog, inventory.
+    inspect(&view, cx, |s, _| {
+        assert!(
+            matches!(&s.studio.dialog_error, Some(message) if message.contains("no longer available"))
+        );
+        assert!(s.studio.reads.is_empty() && s.studio.pending.is_none());
+        let Some(Draft::Create(draft)) = &s.studio.dialog else {
+            panic!("expected Create to stay open after stale rejection");
+        };
+        assert_eq!(draft.image.as_deref(), restored.then_some(IOS));
+        assert!(draft.profile.is_none());
+        let catalog = s.studio.ios.catalog.as_ref().unwrap().as_ref().unwrap();
+        let row = catalog.iter().find(|item| item.id == IOS).unwrap();
+        assert!(row.installed);
+        assert_eq!(
+            row.profiles.first().map(|p| p.id.as_str()),
+            restored.then_some(TABLET)
+        );
+    });
+    ios.assert_launches(&[]);
+
+    let before_refresh = ios.list_call_count();
+    if !restored {
+        ios.clear_runtimes();
+        click(cx, "studio-create-refresh-catalog");
+        inspect(&view, cx, |s, _| {
+            assert!(matches!(&s.studio.ios.catalog, Some(Ok(items)) if items.is_empty()));
+        });
+    }
+    let lists = before_refresh + usize::from(!restored);
+    let (root, search) = cx.update(|window, app| {
+        let s = view.read(app);
+        assert!(s.studio.dialog_focus.contains_focused(window, app));
+        assert!(!s.focus.contains(&opener, window)); // Background is not interactive yet.
+        let root = s.focus.clone();
+        let search_input = s.studio.search.clone();
+        let search = search_input.read(app).focus_handle(app);
+        key(window, app, "escape");
+        assert!(!view.read(app).studio.modal_open());
+        assert_eq!(window.focused(app).as_ref(), Some(&opener));
+        window.draw(app).clear();
+        assert_eq!(root.contains(&opener, window), restored);
+        assert!(root.contains(&search, window));
+        if newer_search_focus {
+            // Change focus after the closing draw but before its deferred effects.
+            search_input.update(app, |input, cx| input.focus(window, cx));
+            assert_eq!(window.focused(app).as_ref(), Some(&search));
+        }
+        (root, search)
+    });
+    cx.update(|window, app| {
+        let expected = if newer_search_focus {
+            &search
+        } else if restored {
+            &opener
+        } else {
+            &root
+        };
+        assert_eq!(root.contains(&opener, window), restored);
+        assert_eq!(window.focused(app).as_ref(), Some(expected));
+    });
+    cx.simulate_keystrokes("cmd-f");
+    cx.update(|window, app| {
+        assert!(root.contains(&search, window));
+        assert_eq!(window.focused(app).as_ref(), Some(&search));
+        assert!(!view.read(app).studio.modal_open());
+    });
+    target(&view, cx, resource);
+    assert_eq!(ios.list_call_count(), lists); // Escape and Cmd+F are focus-only.
+    ios.assert_launches(&[]);
+}
+
+#[gpui::test]
+fn catalog_create_escape_keeps_restored_opener_and_cmd_f(cx: &mut TestAppContext) {
+    check_catalog_opener_after_refresh(cx, CatalogOpener::Restored);
+}
+
+#[gpui::test]
+fn catalog_create_escape_falls_back_to_root_if_opener_removed(cx: &mut TestAppContext) {
+    check_catalog_opener_after_refresh(cx, CatalogOpener::Removed);
+}
+
+#[gpui::test]
+fn catalog_create_escape_does_not_steal_newer_search_focus(cx: &mut TestAppContext) {
+    check_catalog_opener_after_refresh(cx, CatalogOpener::RemovedWithNewerSearchFocus);
+}
+
 #[gpui::test]
 fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestAppContext) {
     let android = AndroidFixture::new();
