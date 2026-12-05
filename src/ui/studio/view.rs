@@ -871,8 +871,10 @@ impl Debugger {
                             Some(&id) == draft.image.as_ref(),
                             !pending,
                             cx,
-                            move |s, _, _| {
+                            move |s, window, _| {
                                 if let Some(Draft::Create(draft)) = &mut s.studio.dialog {
+                                    // The selected option disappears when its menu closes.
+                                    s.studio.dialog_focus.focus(window);
                                     draft.choose_image(id.clone());
                                 }
                             },

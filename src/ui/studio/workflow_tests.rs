@@ -60,7 +60,7 @@ fn target(view: &Entity<Debugger>, cx: &mut VisualTestContext, expected: Resourc
     });
 }
 
-fn create_selection(cx: &mut VisualTestContext, platform: Target) {
+fn choose_create_image(cx: &mut VisualTestContext, platform: Target) {
     click(cx, "studio-images");
     click(
         cx,
@@ -69,6 +69,10 @@ fn create_selection(cx: &mut VisualTestContext, platform: Target) {
             Target::Ios => "studio-create-image-com.apple.CoreSimulator.SimRuntime.iOS-18-1",
         },
     );
+}
+
+fn create_selection(cx: &mut VisualTestContext, platform: Target) {
+    choose_create_image(cx, platform);
     click(cx, "studio-profiles");
     click(
         cx,
@@ -123,6 +127,67 @@ fn open_workspace(
     cx.simulate_resize(size(px(1440.), px(900.)));
     cx.run_until_parked();
     (debugger.unwrap(), cx)
+}
+
+fn check_image_selection_escape(
+    cx: &mut TestAppContext,
+    providers: StudioProviders,
+    platform: Target,
+    image: &str,
+) {
+    let (view, cx) = open_workspace(cx, providers);
+    click(cx, "devices");
+    if platform == Target::Ios {
+        click(cx, "studio-tab-iOS");
+    }
+    let (position, opener) = mouse_down(cx, "studio-create");
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+    choose_create_image(cx, platform);
+    cx.update(|window, app| {
+        window.draw(app).clear();
+        let s = view.read(app);
+        let Some(Draft::Create(draft)) = &s.studio.dialog else {
+            panic!("expected the Create dialog after selection");
+        };
+        assert_eq!(draft.target, platform);
+        assert_eq!(draft.image.as_deref(), Some(image));
+        assert!(draft.options.is_none());
+        let focus_stayed_in_dialog = s.studio.dialog_focus.contains_focused(window, app);
+        key(window, app, "escape");
+        window.draw(app).clear();
+        assert_eq!(
+            (focus_stayed_in_dialog, !view.read(app).studio.modal_open()),
+            (true, true),
+            "selecting an option must preserve focus and allow one Escape to close Create"
+        );
+        assert!(opener.is_focused(window));
+        key(window, app, "cmd-f");
+        let search = &view.read(app).studio.search;
+        assert!(search.read(app).focus_handle(app).is_focused(window));
+    });
+    target(&view, cx, Resource::Devices(platform));
+}
+
+#[gpui::test]
+fn create_image_selection_keeps_escape_working_on_android(cx: &mut TestAppContext) {
+    let android = AndroidFixture::new();
+    let providers = StudioProviders::new(
+        Ok(Arc::new(android.connected_provider())),
+        Err(crate::launcher::LauncherError::Unconfigured),
+    );
+    check_image_selection_escape(cx, providers, Target::Android, IMAGE);
+    assert!(!android.calls().iter().any(|row| row["args"][0] == "create"));
+}
+
+#[gpui::test]
+fn create_image_selection_keeps_escape_working_on_ios(cx: &mut TestAppContext) {
+    let ios = IosFixture::new();
+    let providers = StudioProviders::new(
+        Err(crate::launcher::LauncherError::Unconfigured),
+        Ok(Arc::new(ios.connected_provider())),
+    );
+    check_image_selection_escape(cx, providers, Target::Ios, IOS);
+    ios.assert_launches(&[]);
 }
 
 #[gpui::test]
