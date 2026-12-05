@@ -243,6 +243,7 @@ pub(super) struct Studio {
     dialog: Option<Draft>,
     dialog_focus: FocusHandle,
     origin: Option<FocusHandle>,
+    restored_opener: Option<FocusHandle>,
     search: Entity<InputState>,
     name: Entity<InputState>,
 }
@@ -270,6 +271,7 @@ impl Studio {
             dialog: None,
             dialog_focus: cx.focus_handle(),
             origin: None,
+            restored_opener: None,
             search,
             name: Self::name_input(window, cx),
         }
@@ -290,6 +292,7 @@ impl Studio {
         self.dialog = None;
         self.dialog_error = None;
         self.origin = None;
+        self.restored_opener = None;
     }
 
     fn library(&self, target: Target) -> &Library {
@@ -547,6 +550,7 @@ impl Debugger {
             Draft::Create(draft) => Some(draft.target),
             _ => None,
         };
+        self.studio.restored_opener = None;
         self.studio.origin = window.focused(cx);
         self.studio.dialog_error = None;
         self.studio.dialog = Some(draft);
@@ -578,11 +582,31 @@ impl Debugger {
     fn close_studio_dialog(&mut self, restore_origin: bool, window: &mut Window) {
         let origin = self.studio.origin.take();
         self.studio.leave();
-        if restore_origin {
-            origin.as_ref().unwrap_or(&self.focus).focus(window);
+        if let Some(opener) = origin.filter(|_| restore_origin) {
+            opener.focus(window);
+            if opener != self.focus {
+                self.studio.restored_opener = Some(opener);
+            }
         } else {
             self.focus.focus(window);
         }
+    }
+
+    pub(super) fn defer_studio_focus_check(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(opener) = self.studio.restored_opener.take() else {
+            return;
+        };
+        // The modal frame disables background controls. Check the dispatch tree
+        // only after the closing draw has had a chance to restore the opener.
+        cx.defer_in(window, move |s, window, cx| {
+            if s.devices_view
+                && !s.studio.modal_open()
+                && window.focused(cx).as_ref() == Some(&opener)
+                && !s.focus.contains(&opener, window)
+            {
+                s.focus.focus(window);
+            }
+        });
     }
 
     fn submit_studio_dialog(&mut self, window: &Window, cx: &mut Context<Self>) {
