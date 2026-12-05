@@ -8,10 +8,13 @@ use crate::{
     studio_ios::tests::{BOOTED, Fixture as IosFixture, IOS, SHUTDOWN, TABLET},
     ui::Debugger,
 };
-use gpui::{App, AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    App, AppContext, Entity, FocusHandle, Focusable, Keystroke, Modifiers, MouseButton, Pixels,
+    Point, TestAppContext, VisualTestContext, Window, px, size,
+};
 use gpui_component::{Root, Theme, ThemeMode};
 use serde_json::json;
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx
@@ -20,6 +23,24 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
     cx.simulate_click(bounds.center(), Modifiers::none());
     cx.run_until_parked();
+}
+
+fn mouse_down(cx: &mut VisualTestContext, selector: &'static str) -> (Point<Pixels>, FocusHandle) {
+    let position = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"))
+        .center();
+    cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+    let focus = cx.update(|window, app| {
+        window
+            .focused(app)
+            .expect("mouse down should focus the button")
+    });
+    (position, focus)
+}
+
+fn key(window: &mut Window, app: &mut App, key: &str) {
+    window.dispatch_keystroke(Keystroke::parse(key).unwrap(), app);
 }
 
 fn inspect<R>(
@@ -252,6 +273,226 @@ fn ios_create_refreshes_catalogs_without_usable_choices(cx: &mut TestAppContext)
     target(&view, cx, Resource::Devices(Target::Ios));
     inventory_contains(&view, cx, NAME);
     ios.assert_launches(&[json!(["simctl", "create", NAME, TABLET, IOS])]);
+}
+
+const DRAFT_NAME: &str = "New_Pixel";
+const SEARCH_QUERY: &str = "unchanged-filter";
+
+fn reject_stale_create(
+    view: &Entity<Debugger>,
+    cx: &mut VisualTestContext,
+    platform: Target,
+    invalidate_catalog: impl FnOnce(),
+) -> FocusHandle {
+    click(cx, "pause");
+    click(cx, "state");
+    click(cx, "devices");
+    if platform == Target::Ios {
+        click(cx, "studio-tab-iOS");
+    }
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input(SEARCH_QUERY);
+    let (position, opener) = mouse_down(cx, "studio-create");
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+    assert!(inspect(view, cx, |s, _| s.studio.origin.as_ref() == Some(&opener)));
+    create_selection(cx, platform);
+    cx.simulate_input(DRAFT_NAME);
+    invalidate_catalog();
+    click(cx, "studio-dialog-submit");
+    inspect(view, cx, |s, _| {
+        assert!(s.studio.dialog_error.is_some());
+        assert!(s.studio.reads.is_empty() && s.studio.pending.is_none());
+    });
+    opener
+}
+
+fn check_catalog_refresh_shortcuts(
+    view: &Entity<Debugger>,
+    cx: &mut VisualTestContext,
+    opener: &FocusHandle,
+    platform: Target,
+    settled: bool,
+    expected_image: Option<&'static str>,
+) {
+    let catalog = Resource::Catalog(platform);
+    let capture = inspect(view, cx, |s, _| {
+        assert!(s.capture.pinned.is_some());
+        (s.capture.pinned, s.capture.session.events.len())
+    });
+    let assert_background = move |s: &Debugger, app: &App| {
+        assert!(s.devices_view && s.state_view);
+        assert_eq!(s.studio.resource(), Resource::Devices(platform));
+        assert_eq!((s.capture.pinned, s.capture.session.events.len()), capture);
+        assert_eq!(s.studio.search.read(app).value().as_str(), SEARCH_QUERY);
+    };
+
+    let opener = opener.clone();
+    let probe = move |view: &Entity<Debugger>, window: &mut Window, app: &mut App| {
+        let focused = view.read(app).studio.dialog_focus.is_focused(window);
+        key(window, app, "cmd-f");
+        key(window, app, "cmd-1");
+        key(window, app, "enter"); // Never submit a pending read or a reconciled draft.
+        let s = view.read(app);
+        assert_background(s, app);
+        assert!(
+            !s.studio
+                .search
+                .read(app)
+                .focus_handle(app)
+                .is_focused(window)
+        );
+        assert_eq!(s.studio.reads.is_empty(), settled);
+        assert!(s.studio.pending.is_none());
+        assert_eq!(s.studio.name.read(app).value().as_str(), DRAFT_NAME);
+        let Some(Draft::Create(draft)) = &s.studio.dialog else {
+            panic!("expected shortcuts to leave the create dialog open");
+        };
+        assert_eq!(draft.target, platform);
+        if settled {
+            assert_eq!(draft.image.as_deref(), expected_image);
+            assert!(draft.profile.is_none() && draft.options.is_none());
+        }
+        key(window, app, "escape");
+        window.draw(app).clear();
+        let s = view.read(app);
+        assert_eq!(
+            (focused, !s.studio.modal_open()),
+            (true, true),
+            "modal focus and Escape dismissal (settled={settled})"
+        );
+        assert!(opener.is_focused(window));
+        assert_background(s, app);
+        if !settled {
+            key(window, app, "cmd-f");
+            let s = view.read(app);
+            assert_eq!(s.studio.reads, [catalog]);
+            assert!(
+                s.studio
+                    .search
+                    .read(app)
+                    .focus_handle(app)
+                    .is_focused(window)
+            );
+        }
+    };
+
+    let (position, button) = mouse_down(cx, "studio-create-refresh-catalog");
+    let saw_loading = Rc::new(Cell::new(false));
+    let subscription = cx.update(|window, app| {
+        assert!(view.read(app).studio.dialog_focus.contains(&button, window));
+        let handle = window.window_handle();
+        let saw_loading = saw_loading.clone();
+        let probe = probe.clone();
+        let mut button = Some(button);
+        // Mouse-up drains GPUI's executor after dispatch. Observe the click's
+        // notification synchronously so we can redraw and exercise loading first.
+        app.observe(view, move |view, app| {
+            let Some(button) = button.take() else { return };
+            handle
+                .update(app, |_, window, app| {
+                    window.draw(app).clear();
+                    let s = view.read(app);
+                    assert_eq!(s.studio.reads, [catalog]);
+                    assert!(!s.studio.dialog_focus.contains(&button, window));
+                    saw_loading.set(true);
+                    drop(button);
+                    if !settled {
+                        probe(&view, window, app);
+                    }
+                })
+                .unwrap();
+        })
+    });
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+    assert!(saw_loading.get());
+    drop(subscription);
+    if settled {
+        cx.update(|window, app| {
+            window.draw(app).clear();
+            probe(view, window, app);
+        });
+    } else {
+        cx.update(|window, app| {
+            window.draw(app).clear();
+            let s = view.read(app);
+            assert!(!s.studio.modal_open());
+            assert!(
+                s.studio
+                    .search
+                    .read(app)
+                    .focus_handle(app)
+                    .is_focused(window)
+            );
+            assert_background(s, app);
+        });
+    }
+    target(view, cx, Resource::Devices(platform));
+    inspect(view, cx, |s, _| {
+        assert!(matches!(s.studio.library(platform).catalog, Some(Ok(_))));
+    });
+}
+
+fn empty_refresh_shortcuts(cx: &mut TestAppContext, settled: bool) {
+    let ios = IosFixture::new();
+    let providers = StudioProviders::new(
+        Err(crate::launcher::LauncherError::Unconfigured),
+        Ok(Arc::new(ios.connected_provider())),
+    );
+    let (view, cx) = open_workspace(cx, providers);
+    let opener = reject_stale_create(&view, cx, Target::Ios, || ios.clear_runtimes());
+    inspect(&view, cx, |s, _| {
+        assert!(matches!(&s.studio.ios.catalog, Some(Ok(items)) if items.is_empty()));
+    });
+    ios.replace_phone_with_tablet();
+    let lists = ios.list_call_count();
+    check_catalog_refresh_shortcuts(&view, cx, &opener, Target::Ios, settled, None);
+    assert_eq!(ios.list_call_count(), lists + 1);
+    ios.assert_launches(&[]);
+}
+
+fn error_retry_shortcuts(cx: &mut TestAppContext, settled: bool) {
+    let android = AndroidFixture::new();
+    let providers = StudioProviders::new(
+        Ok(Arc::new(android.connected_provider())),
+        Err(crate::launcher::LauncherError::Unconfigured),
+    );
+    let (view, cx) = open_workspace(cx, providers);
+    let opener = reject_stale_create(&view, cx, Target::Android, || {
+        android.mode("profile-removed-catalog-error");
+    });
+    inspect(&view, cx, |s, _| {
+        assert!(matches!(s.studio.android.catalog, Some(Err(_))));
+        let Some(Draft::Create(draft)) = &s.studio.dialog else {
+            panic!("expected the rejected create draft");
+        };
+        assert_eq!(draft.profile.as_deref(), Some("Nexus 10"));
+    });
+    android.mode("profile-removed");
+    let calls = android.calls().len();
+    check_catalog_refresh_shortcuts(&view, cx, &opener, Target::Android, settled, Some(IMAGE));
+    let recorded = android.calls();
+    assert_eq!(recorded.len(), calls + 2); // Image and profile lists only.
+    assert!(!recorded.iter().any(|row| row["args"][0] == "create"));
+}
+
+#[gpui::test]
+fn empty_catalog_refresh_shortcuts_while_loading(cx: &mut TestAppContext) {
+    empty_refresh_shortcuts(cx, false);
+}
+
+#[gpui::test]
+fn empty_catalog_refresh_shortcuts_after_settling(cx: &mut TestAppContext) {
+    empty_refresh_shortcuts(cx, true);
+}
+
+#[gpui::test]
+fn catalog_error_retry_shortcuts_while_loading(cx: &mut TestAppContext) {
+    error_retry_shortcuts(cx, false);
+}
+
+#[gpui::test]
+fn catalog_error_retry_shortcuts_after_settling(cx: &mut TestAppContext) {
+    error_retry_shortcuts(cx, true);
 }
 
 #[gpui::test]
