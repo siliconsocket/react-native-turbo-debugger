@@ -152,6 +152,25 @@ impl CreateDraft {
         }
         self.options = None;
     }
+
+    fn reconcile_catalog(&mut self, items: &[CatalogItem]) {
+        let Some(image) = items.iter().find(|item| {
+            self.image.as_ref() == Some(&item.id) && item.installed && !item.profiles.is_empty()
+        }) else {
+            self.image = None;
+            self.profile = None;
+            self.options = None;
+            return;
+        };
+        if self
+            .profile
+            .as_ref()
+            .is_some_and(|id| !image.profiles.iter().any(|profile| &profile.id == id))
+        {
+            self.profile = None;
+            self.options = None;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -303,7 +322,15 @@ impl Studio {
         };
         match data {
             Data::Devices(devices) => library.devices = Some(devices),
-            Data::Catalog(catalog) => library.catalog = Some(catalog),
+            Data::Catalog(catalog) => {
+                if let Ok(items) = &catalog
+                    && let Some(Draft::Create(draft)) = &mut self.dialog
+                    && draft.target == resource.target()
+                {
+                    draft.reconcile_catalog(items);
+                }
+                library.catalog = Some(catalog);
+            }
         }
     }
 
@@ -501,6 +528,11 @@ impl Debugger {
                 if attempted_in_dialog {
                     self.studio.dialog_error = Some(message);
                 }
+                if creates {
+                    // Provider errors don't distinguish stale selections from other
+                    // rejections. Re-read before making the form eligible again.
+                    self.studio_read(Resource::Catalog(op.target), cx);
+                }
             }
         }
         self.studio_read(resource, cx);
@@ -680,6 +712,24 @@ mod tests {
         assert_eq!(draft.action("      "), None);
         assert_eq!(draft.action(" New name "), None);
         assert_eq!(draft.action("New name"), Some((Target::Ios, expected)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn studio_create_draft_clears_unavailable_image_and_its_profile() {
+        let provider = demo::providers().for_platform(&Platform::Ios).unwrap();
+        let mut items = provider.catalog().unwrap();
+        let mut draft = CreateDraft::new(Target::Ios, Some(items[0].id.clone()));
+        draft.profile = Some(items[0].profiles[0].id.clone());
+        draft.reconcile_catalog(&items);
+        assert_eq!(draft.image.as_deref(), Some(items[0].id.as_str()));
+        assert_eq!(
+            draft.profile.as_deref(),
+            Some(items[0].profiles[0].id.as_str())
+        );
+
+        items[0].installed = false;
+        draft.reconcile_catalog(&items);
+        assert!(draft.image.is_none() && draft.profile.is_none());
     }
 
     #[::core::prelude::v1::test]

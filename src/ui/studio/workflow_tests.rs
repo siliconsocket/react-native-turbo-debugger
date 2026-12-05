@@ -5,7 +5,7 @@ use crate::{
     launcher::DeviceId,
     studio::{StudioAction, StudioDeviceState, StudioProviders},
     studio_android::tests::{DOWNLOADABLE, Fixture as AndroidFixture, IMAGE},
-    studio_ios::tests::{BOOTED, Fixture as IosFixture, IOS, PHONE, SHUTDOWN},
+    studio_ios::tests::{BOOTED, Fixture as IosFixture, IOS, SHUTDOWN, TABLET},
     ui::Debugger,
 };
 use gpui::{App, AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
@@ -269,7 +269,8 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
     create_reset(&view, cx, Target::Android);
     create_selection(cx, Target::Android);
     cx.simulate_input("New_Pixel");
-    android.mode("profile-removed"); // The listed profile disappears at execution time.
+    // The profile disappears at execution time and the follow-up catalog read fails.
+    android.mode("profile-removed-catalog-error");
     click(cx, "studio-dialog-submit");
     inspect(&view, cx, |s, _| {
         assert!(
@@ -279,8 +280,43 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
                 .unwrap()
                 .contains("no longer available")
         );
+        assert!(s.studio.reads.is_empty());
+        assert!(matches!(s.studio.android.catalog, Some(Err(_))));
     });
     assert!(!android.calls().iter().any(|row| row["args"][0] == "create"));
+    let calls = android.calls();
+    click(cx, "studio-dialog-submit"); // Failed refresh must not allow a send.
+    assert_eq!(android.calls(), calls);
+    android.mode("profile-removed");
+    click(cx, "studio-create-refresh-catalog");
+    inspect(&view, cx, |s, cx| {
+        let Some(Draft::Create(draft)) = &s.studio.dialog else {
+            panic!("expected to stay in the create dialog");
+        };
+        assert_eq!(draft.target, Target::Android);
+        assert_eq!(draft.image.as_deref(), Some(IMAGE));
+        assert_eq!(draft.profile, None);
+        assert_eq!(s.studio.name.read(cx).value().as_str(), "New_Pixel");
+    });
+    let calls = android.calls();
+    click(cx, "studio-dialog-submit"); // Disabled; don't even ask the provider again.
+    assert_eq!(android.calls(), calls);
+    click(cx, "studio-profiles");
+    click(cx, "studio-create-profile-pixel_8");
+    inspect(&view, cx, |s, cx| {
+        let Some(Draft::Create(draft)) = &s.studio.dialog else {
+            panic!("expected create dialog");
+        };
+        assert_eq!(draft.profile.as_deref(), Some("pixel_8"));
+        let (target, action) = s
+            .studio
+            .dialog
+            .as_ref()
+            .unwrap()
+            .action(&s.studio.name.read(cx).value())
+            .unwrap();
+        assert!(s.studio.can_act(target, &action));
+    });
     click(cx, "studio-create-iOS");
     create_reset(&view, cx, Target::Ios);
     click(cx, "studio-dialog-submit"); // No stale cross-platform send.
@@ -290,13 +326,33 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
         assert!(s.studio.name.read(cx).value().is_empty())
     });
     cx.simulate_input("QA phone");
+    ios.replace_phone_with_tablet(); // The simulator model changes after selection.
+    click(cx, "studio-dialog-submit");
+    ios.assert_launches(&[
+        json!(["simctl", "boot", SHUTDOWN]),
+        json!(["simctl", "shutdown", BOOTED]),
+    ]);
+    inspect(&view, cx, |s, cx| {
+        let Some(Draft::Create(draft)) = &s.studio.dialog else {
+            panic!("expected to stay in the create dialog");
+        };
+        assert_eq!(draft.target, Target::Ios);
+        assert_eq!(draft.image.as_deref(), Some(IOS));
+        assert_eq!(draft.profile, None);
+        assert_eq!(s.studio.name.read(cx).value().as_str(), "QA phone");
+    });
+    click(cx, "studio-profiles");
+    click(
+        cx,
+        "studio-create-profile-com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro",
+    );
     click(cx, "studio-dialog-submit");
     target(&view, cx, Resource::Devices(Target::Ios));
     inventory_contains(&view, cx, "QA phone");
     ios.assert_launches(&[
         json!(["simctl", "boot", SHUTDOWN]),
         json!(["simctl", "shutdown", BOOTED]),
-        json!(["simctl", "create", "QA phone", PHONE, IOS]),
+        json!(["simctl", "create", "QA phone", TABLET, IOS]),
     ]);
 
     // Use the compact layout to create on Android; verify success switches the inventory tab.

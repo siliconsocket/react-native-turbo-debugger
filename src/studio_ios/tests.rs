@@ -13,7 +13,7 @@ const OLD_IOS: &str = "com.apple.CoreSimulator.SimRuntime.iOS-17-5";
 const NO_MODELS: &str = "com.apple.CoreSimulator.SimRuntime.iOS-18-0";
 const TV_OS: &str = "com.apple.CoreSimulator.SimRuntime.tvOS-18-1";
 pub(crate) const PHONE: &str = "com.apple.CoreSimulator.SimDeviceType.iPhone-16";
-const TABLET: &str = "com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro";
+pub(crate) const TABLET: &str = "com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro";
 const SOURCE: &str = include_str!("../../tests/fixtures/studio_ios.json");
 
 pub(crate) struct Fixture {
@@ -91,6 +91,13 @@ impl Fixture {
             assert_eq!(device["udid"], SHUTDOWN);
             assert_eq!(device["state"], "Shutdown");
             device["state"] = json!("Booted");
+        });
+    }
+
+    pub(crate) fn replace_phone_with_tablet(&self) {
+        self.change_inventory(|snapshot| {
+            assert_eq!(snapshot["runtimes"][0]["identifier"], IOS);
+            snapshot["runtimes"][0]["supportedDeviceTypes"][0]["identifier"] = json!(TABLET);
         });
     }
 
@@ -286,9 +293,7 @@ fn studio_ios_catalog_and_create_pin_the_same_xcode_and_exact_ids() {
     fixture.assert_launches(&[]);
 
     // Remove the profile after the initial catalog was displayed.
-    fixture.change_inventory(|snapshot| {
-        snapshot["runtimes"][0]["supportedDeviceTypes"][0]["identifier"] = json!(TABLET);
-    });
+    fixture.replace_phone_with_tablet();
     assert!(ios.perform(&create(IOS, PHONE, "New")).is_err());
     fixture.change_inventory(|snapshot| {
         snapshot["devicetypes"].as_array_mut().unwrap().remove(0);
