@@ -811,7 +811,11 @@ impl Debugger {
                 false,
                 !pending,
                 cx,
-                move |s, _, cx| s.studio_read(Resource::Catalog(target), cx),
+                move |s, window, cx| {
+                    // The loading form removes this button; keep keys in the dialog.
+                    s.studio.dialog_focus.focus(window);
+                    s.studio_read(Resource::Catalog(target), cx);
+                },
             )
         };
         if let Some(Err(error)) = catalog {
