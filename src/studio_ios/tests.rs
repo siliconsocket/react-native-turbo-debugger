@@ -68,7 +68,6 @@ impl Fixture {
             xcode: Xcode {
                 xcode_select: tool.into(),
                 xcrun: tool.into(),
-                open: tool.into(),
                 override_dir: None,
                 pinned_dir: OnceLock::new(),
                 read_timeout: Duration::from_secs(10),
@@ -86,12 +85,12 @@ impl Fixture {
         fs::write(self.root.join(name), []).unwrap();
     }
 
-    pub(crate) fn shut_down_booted_simulator(&self) {
+    pub(crate) fn mark_stopped_simulator_booted(&self) {
         self.change_inventory(|snapshot| {
-            let device = &mut snapshot["devices"][IOS][0];
-            assert_eq!(device["udid"], BOOTED);
-            assert_eq!(device["state"], "Booted");
-            device["state"] = json!("Shutdown");
+            let device = &mut snapshot["devices"][IOS][1];
+            assert_eq!(device["udid"], SHUTDOWN);
+            assert_eq!(device["state"], "Shutdown");
+            device["state"] = json!("Booted");
         });
     }
 
@@ -113,7 +112,7 @@ impl Fixture {
         let calls = self.calls();
         let actual = calls
             .iter()
-            .filter(|call| call[0][0] == "-a" || (call[0][0] == "simctl" && call[0][1] != "list"))
+            .filter(|call| call[0][0] != "-p" && call[0] != json!(["simctl", "list", "-j"]))
             .map(|call| call[0].clone())
             .collect::<Vec<_>>();
         assert_eq!(actual, expected, "all recorded calls: {calls:?}");
@@ -124,16 +123,6 @@ impl Fixture {
                 assert_eq!(call[1], self.developer.to_str().unwrap());
             }
         }
-    }
-
-    pub(crate) fn open_call(&self, id: &str) -> Value {
-        json!([
-            "-a",
-            self.developer.join("Applications/Simulator.app"),
-            "--args",
-            "-CurrentDeviceUDID",
-            id
-        ])
     }
 
     fn assert_stalled_child_reaped(&self) {
@@ -170,7 +159,20 @@ fn stop(id: &str) -> StudioAction {
 }
 
 #[test]
-fn studio_ios_only_lists_xcode_ios_and_opens_or_boots_exact_ids() {
+fn studio_ios_rejects_exact_open_even_for_a_booted_simulator() {
+    let fixture = Fixture::new();
+    let action = StudioAction::Open(DeviceId(BOOTED.into()));
+    let result = fixture.provider.perform(&action);
+    let calls = fixture.calls();
+    assert!(
+        matches!(&result, Err(LauncherError::Provider(message)) if message.contains("cannot select a simulator window")),
+        "{result:?}; recorded subprocess calls: {calls:?}"
+    );
+    assert!(calls.is_empty(), "unsupported Open must not spawn a tool");
+}
+
+#[test]
+fn studio_ios_only_lists_xcode_ios_and_boots_exact_stopped_ids_without_opening() {
     let fixture = Fixture::new();
     let ios = &fixture.provider;
     let inventory = ios.inventory_with_warnings().unwrap();
@@ -180,11 +182,11 @@ fn studio_ios_only_lists_xcode_ios_and_opens_or_boots_exact_ids() {
     };
     assert_eq!(booted.id.0, BOOTED);
     assert_eq!(booted.state, StudioDeviceState::Running);
-    assert!(booted.can_start && booted.can_stop);
+    assert!(!booted.can_start && booted.can_stop);
     assert_eq!(shutdown.id.0, SHUTDOWN);
     assert_eq!(shutdown.state, StudioDeviceState::Stopped);
     assert!(shutdown.can_start && !shutdown.can_stop);
-    assert!(extra.can_start && extra.can_stop);
+    assert!(!extra.can_start && extra.can_stop);
 
     for unknown in [
         "Matched phone",
@@ -194,15 +196,11 @@ fn studio_ios_only_lists_xcode_ios_and_opens_or_boots_exact_ids() {
     ] {
         assert!(ios.perform(&start(unknown)).is_err());
     }
-    assert!(
-        ios.perform(&start(BOOTED))
-            .unwrap()
-            .contains("window requested")
-    );
-    assert!(
-        ios.perform(&start(SHUTDOWN))
-            .unwrap()
-            .contains("boot and open requested")
+    assert!(ios.perform(&start(BOOTED)).is_err());
+    fixture.assert_launches(&[]);
+    assert_eq!(
+        ios.perform(&start(SHUTDOWN)).unwrap(),
+        "Simulator boot requested; refresh to confirm its state"
     );
     fixture.flag("boot-error");
     assert!(ios.perform(&start(SHUTDOWN)).is_err());
@@ -210,46 +208,34 @@ fn studio_ios_only_lists_xcode_ios_and_opens_or_boots_exact_ids() {
     assert!(ios.perform(&start(BOOTED)).is_err());
     assert_eq!(ios.inventory().unwrap()[0].state, StudioDeviceState::Busy);
     fixture.assert_launches(&[
-        fixture.open_call(BOOTED),
         json!(["simctl", "boot", SHUTDOWN]),
-        fixture.open_call(SHUTDOWN),
         json!(["simctl", "boot", SHUTDOWN]),
     ]);
 }
 
 #[test]
-fn studio_ios_preserves_rows_and_stop_if_simulator_app_is_missing() {
+fn studio_ios_preserves_partial_inventory_and_simctl_actions_without_simulator_app() {
     let fixture = Fixture::new();
     fs::remove_dir(fixture.developer.join("Applications/Simulator.app")).unwrap();
     let ios = &fixture.provider;
     let inventory = ios.inventory_with_warnings().unwrap();
     assert_eq!(inventory.devices.len(), 3);
-    assert!(inventory.devices.iter().all(|row| !row.can_start));
+    assert!(inventory.devices[1].can_start);
     assert!(inventory.devices[0].can_stop);
     assert!(inventory.warnings[0].contains("Simulator.app"));
     assert!(
         matches!(ios.inventory(), Err(LauncherError::Provider(w)) if w.contains("Simulator.app"))
     );
     assert!(ios.catalog().is_ok());
-    assert!(ios.perform(&start(SHUTDOWN)).is_err());
+    assert!(ios.perform(&start(SHUTDOWN)).is_ok());
+    assert!(ios.perform(&stop(BOOTED)).is_ok());
     fixture.flag("list-error");
     assert!(ios.inventory_with_warnings().is_err());
     assert!(ios.catalog().is_err());
     assert!(ios.perform(&stop(BOOTED)).is_err());
-    fixture.assert_launches(&[]);
-}
-
-#[test]
-fn studio_ios_failed_open_after_boot_reports_partial_action_without_retry() {
-    let fixture = Fixture::new();
-    fixture.flag("open-error");
-    assert!(matches!(
-        fixture.provider.perform(&start(SHUTDOWN)),
-        Err(LauncherError::Provider(w)) if w.contains("accepted the boot request")
-    ));
     fixture.assert_launches(&[
         json!(["simctl", "boot", SHUTDOWN]),
-        fixture.open_call(SHUTDOWN),
+        json!(["simctl", "shutdown", BOOTED]),
     ]);
 }
 
@@ -448,21 +434,20 @@ fn studio_ios_mutation_timeouts_leave_outcome_unknown_and_reap_child() {
             "shutdown-timeout",
             stop(BOOTED),
             "iOS Stop",
-            Some(json!(["simctl", "shutdown", BOOTED])),
+            json!(["simctl", "shutdown", BOOTED]),
         ),
         (
             "create-timeout",
             create(IOS, PHONE, "New phone"),
             "iOS Create",
-            Some(json!(["simctl", "create", "New phone", PHONE, IOS])),
+            json!(["simctl", "create", "New phone", PHONE, IOS]),
         ),
         (
             "boot-timeout",
             start(SHUTDOWN),
             "iOS Start",
-            Some(json!(["simctl", "boot", SHUTDOWN])),
+            json!(["simctl", "boot", SHUTDOWN]),
         ),
-        ("open-timeout", start(BOOTED), "iOS Open", None),
     ] {
         let mut fixture = Fixture::new();
         fixture.provider.xcode.action_timeout = Duration::from_secs(2);
@@ -471,6 +456,6 @@ fn studio_ios_mutation_timeouts_leave_outcome_unknown_and_reap_child() {
         assert_eq!(error, LauncherError::ActionTimeout(expected));
         assert!(error.to_string().contains("outcome is unknown"));
         fixture.assert_stalled_child_reaped();
-        fixture.assert_launches(&[command.unwrap_or_else(|| fixture.open_call(BOOTED))]);
+        fixture.assert_launches(&[command]);
     }
 }

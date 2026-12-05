@@ -462,7 +462,6 @@ impl Debugger {
                 .filter(|op| op.target == target)
                 .and_then(|op| match &op.action {
                     StudioAction::Start(item) if item == id => Some("Starting…"),
-                    StudioAction::Open(item) if item == id => Some("Opening…"),
                     StudioAction::Stop(item) if item == id => Some("Stopping…"),
                     _ => None,
                 });
@@ -500,23 +499,18 @@ impl Debugger {
                     .debug_selector(|| format!("studio-{}-stop-row-{index}", target.label())),
                 );
             }
-            if !android || device.state != StudioDeviceState::Running {
-                let (key, label, action) = if !android && device.state == StudioDeviceState::Running
-                {
-                    ("open", "Open", StudioAction::Open(id.clone()))
-                } else {
-                    ("start", "Start", StudioAction::Start(id.clone()))
-                };
+            if device.state != StudioDeviceState::Running {
+                let action = StudioAction::Start(id.clone());
                 actions = actions.child(
                     control(
-                        format!("studio-{}-{key}-{}", target.label(), id.0),
-                        label,
+                        format!("studio-{}-start-{}", target.label(), id.0),
+                        "Start",
                         android,
                         actions_enabled && self.studio.can_act(target, &action),
                         cx,
                         move |s, window, cx| s.studio_perform(target, action.clone(), window, cx),
                     )
-                    .debug_selector(|| format!("studio-{}-{key}-row-{index}", target.label())),
+                    .debug_selector(|| format!("studio-{}-start-row-{index}", target.label())),
                 );
             }
             let detail = match (inline_system, device.detail.is_empty()) {
@@ -580,6 +574,10 @@ impl Debugger {
                     format!("LOCAL SIMULATORS   {:02}", devices.len()),
                     "secondary",
                 ))
+                .child(
+                    muted("To view a device, open Simulator from Xcode and select it there.")
+                        .debug_selector(|| "studio-ios-manual-open".to_owned()),
+                )
             })
             .child(list)
     }

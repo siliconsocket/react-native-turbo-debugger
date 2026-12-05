@@ -59,45 +59,15 @@ impl IosStudioProvider {
         let context = self.xcode.context()?;
         let snapshot = self.xcode.snapshot(context)?;
         let device = self.current_device(&snapshot, id)?;
-        if !matches!(device.state.as_str(), "Shutdown" | "Booted") {
+        if device.state != "Shutdown" {
             return Err(provider(
-                "The selected simulator is not ready to start or open; refresh Devices",
+                "The selected simulator is not stopped in this Xcode; refresh Devices",
             ));
         }
-        let simulator = self.xcode.simulator_app(context)?;
-        let booting = device.state == "Shutdown";
-        if booting {
-            self.xcode.mutate(context, &["boot", &id.0], "iOS Start")?;
-        }
-        if let Err(error) = self.xcode.open(context, &simulator, id) {
-            if booting && !matches!(error, LauncherError::ActionTimeout(_)) {
-                return Err(provider(format!(
-                    "Xcode accepted the boot request, but Simulator could not be opened: {error}. Refresh Devices before retrying."
-                )));
-            }
-            return Err(error);
-        }
-        if booting {
-            Ok("Simulator boot and open requested; refresh to check its state".into())
-        } else {
-            Ok("Simulator window requested for the selected device".into())
-        }
-    }
-
-    fn open(&self, id: &DeviceId) -> Result<String, LauncherError> {
-        if !is_uuid(&id.0) {
-            return Err(provider("Invalid iOS simulator UUID"));
-        }
-        let context = self.xcode.context()?;
-        let snapshot = self.xcode.snapshot(context)?;
-        if self.current_device(&snapshot, id)?.state != "Booted" {
-            return Err(provider(
-                "The selected simulator is not booted in this Xcode; refresh Devices",
-            ));
-        }
-        let simulator = self.xcode.simulator_app(context)?;
-        self.xcode.open(context, &simulator, id)?;
-        Ok("Simulator window requested for the selected device".into())
+        // Booting a device and selecting its window are separate. `open --args`
+        // only passes argv to main(), which doesn't run again on process reuse.
+        self.xcode.mutate(context, &["boot", &id.0], "iOS Start")?;
+        Ok("Simulator boot requested; refresh to confirm its state".into())
     }
 
     fn stop(&self, id: &DeviceId) -> Result<String, LauncherError> {
@@ -185,12 +155,11 @@ impl StudioProvider for IosStudioProvider {
     fn inventory_with_warnings(&self) -> Result<StudioInventory, LauncherError> {
         let context = self.xcode.context()?;
         let snapshot = self.xcode.snapshot(context)?;
-        let can_open = self.xcode.simulator_app(context).is_ok();
-        let warnings = if can_open {
+        let warnings = if self.xcode.has_simulator_app(context) {
             vec![]
         } else {
             vec![
-                "Simulator.app is missing from the selected Xcode; Start and Open are unavailable."
+                "Simulator.app is missing from the selected Xcode; install full Xcode to view simulator windows."
                     .into(),
             ]
         };
@@ -215,11 +184,7 @@ impl StudioProvider for IosStudioProvider {
                         "Unavailable in Xcode".into()
                     },
                     state,
-                    can_start: can_open
-                        && matches!(
-                            state,
-                            StudioDeviceState::Stopped | StudioDeviceState::Running
-                        ),
+                    can_start: state == StudioDeviceState::Stopped,
                     can_stop: state == StudioDeviceState::Running,
                 }
             })
@@ -233,8 +198,14 @@ impl StudioProvider for IosStudioProvider {
     }
 
     fn perform(&self, action: &StudioAction) -> Result<String, LauncherError> {
-        if matches!(action, StudioAction::Download(_)) {
-            return Err(provider(DOWNLOAD_GUIDANCE));
+        match action {
+            StudioAction::Download(_) => return Err(provider(DOWNLOAD_GUIDANCE)),
+            StudioAction::Open(_) => {
+                return Err(provider(
+                    "Devices cannot select a simulator window; open Simulator from Xcode and select the device there.",
+                ));
+            }
+            _ => {}
         }
         let _mutation = self
             .mutation
@@ -242,14 +213,15 @@ impl StudioProvider for IosStudioProvider {
             .map_err(|_| provider("Another iOS action is in progress; refresh devices"))?;
         match action {
             StudioAction::Start(id) => self.start(id),
-            StudioAction::Open(id) => self.open(id),
             StudioAction::Stop(id) => self.stop(id),
             StudioAction::Create {
                 image,
                 profile,
                 name,
             } => self.create(image, profile, name),
-            StudioAction::Download(_) => unreachable!("downloads were rejected before locking"),
+            StudioAction::Download(_) | StudioAction::Open(_) => {
+                unreachable!("unsupported actions were rejected before locking")
+            }
         }
     }
 }
@@ -257,7 +229,6 @@ impl StudioProvider for IosStudioProvider {
 struct Xcode {
     xcrun: PathBuf,
     xcode_select: PathBuf,
-    open: PathBuf,
     override_dir: Option<OsString>,
     pinned_dir: OnceLock<PathBuf>,
     read_timeout: Duration,
@@ -269,7 +240,6 @@ impl Xcode {
         Self {
             xcrun: "/usr/bin/xcrun".into(),
             xcode_select: "/usr/bin/xcode-select".into(),
-            open: "/usr/bin/open".into(),
             override_dir: env::var_os("DEVELOPER_DIR"),
             pinned_dir: OnceLock::new(),
             read_timeout: Duration::from_secs(10),
@@ -334,35 +304,11 @@ impl Xcode {
         Snapshot::parse(&output)
     }
 
-    fn simulator_app(&self, context: &Path) -> Result<PathBuf, LauncherError> {
-        let app = context.join("Applications/Simulator.app");
-        if app
+    fn has_simulator_app(&self, context: &Path) -> bool {
+        context
+            .join("Applications/Simulator.app")
             .canonicalize()
             .is_ok_and(|resolved| resolved.starts_with(context) && resolved.is_dir())
-        {
-            Ok(app)
-        } else {
-            Err(LauncherError::InvalidConfiguration(
-                "Simulator.app not found in the selected Xcode".into(),
-            ))
-        }
-    }
-
-    fn open(&self, context: &Path, app: &Path, id: &DeviceId) -> Result<(), LauncherError> {
-        run(
-            Command::new(&self.open)
-                .env("DEVELOPER_DIR", context)
-                .arg("-a")
-                .arg(app)
-                .args(["--args", "-CurrentDeviceUDID", &id.0]),
-            self.action_timeout,
-            "iOS Open",
-        )
-        .map(|_| ())
-        .map_err(|error| match error {
-            LauncherError::Timeout => LauncherError::ActionTimeout("iOS Open"),
-            other => other,
-        })
     }
 
     fn mutate(
