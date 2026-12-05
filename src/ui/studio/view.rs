@@ -804,24 +804,31 @@ impl Debugger {
         if reading {
             return form.child(muted("Checking installed images and compatible devices…"));
         }
+        let refresh_catalog = |label| {
+            control(
+                "studio-create-refresh-catalog",
+                label,
+                false,
+                !pending,
+                cx,
+                move |s, _, cx| s.studio_read(Resource::Catalog(target), cx),
+            )
+        };
         if let Some(Err(error)) = catalog {
             return form
                 .child(div().text_color(color("error")).child(error.to_string()))
-                .child(control(
-                    "studio-create-refresh-catalog",
-                    "Retry catalog refresh",
-                    false,
-                    !pending,
-                    cx,
-                    move |s, _, cx| s.studio_read(Resource::Catalog(target), cx),
-                ));
+                .child(refresh_catalog("Retry catalog refresh"));
         }
         if images.is_empty() {
-            return form.child(muted(if android {
-                "No installed Android image with hardware profiles. Check System images and SDK Command-line Tools."
-            } else {
-                "No installed iOS runtime with compatible models. Check Xcode Settings → Components."
-            }));
+            return form
+                .child(muted(if android {
+                    "No installed Android image with hardware profiles. Check System images and SDK Command-line Tools."
+                } else {
+                    "No installed iOS runtime with compatible models. Check Xcode Settings → Components."
+                }))
+                .when(matches!(catalog, Some(Ok(_))), |form| {
+                    form.child(refresh_catalog("Refresh catalog"))
+                });
         }
         let dropdown = |id, label: &str, options, available| {
             control(
