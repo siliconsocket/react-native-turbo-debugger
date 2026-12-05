@@ -159,6 +159,102 @@ fn ios_has_no_per_device_open_and_stale_start_does_not_launch(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn ios_create_refreshes_catalogs_without_usable_choices(cx: &mut TestAppContext) {
+    const NAME: &str = "QA tablet";
+    let ios = IosFixture::new();
+    ios.flag("record-state");
+    let providers = StudioProviders::new(
+        Err(crate::launcher::LauncherError::Unconfigured),
+        Ok(Arc::new(ios.connected_provider())),
+    );
+    let (view, cx) = open_workspace(cx, providers);
+    let assert_draft = |cx: &mut VisualTestContext, image: Option<&str>| {
+        inspect(&view, cx, |s, cx| {
+            assert!(s.studio.reads.is_empty() && s.studio.pending.is_none());
+            let Some(Draft::Create(draft)) = &s.studio.dialog else {
+                panic!("expected to stay in the create dialog");
+            };
+            assert_eq!(draft.target, Target::Ios);
+            assert_eq!(draft.image.as_deref(), image);
+            assert!(draft.profile.is_none() && draft.options.is_none());
+            assert_eq!(s.studio.name.read(cx).value().as_str(), NAME);
+        });
+    };
+    let assert_create_blocked = |cx: &mut VisualTestContext, image| {
+        let lists = ios.list_call_count();
+        click(cx, "studio-dialog-submit");
+        assert_draft(cx, image);
+        assert_eq!(ios.list_call_count(), lists);
+        ios.assert_launches(&[]);
+    };
+    let refresh_catalog = |cx: &mut VisualTestContext| {
+        let lists = ios.list_call_count();
+        click(cx, "studio-create-refresh-catalog");
+        assert_eq!(ios.list_call_count(), lists + 1);
+        ios.assert_launches(&[]);
+    };
+
+    click(cx, "devices");
+    click(cx, "studio-tab-iOS");
+    click(cx, "studio-create");
+    create_selection(cx, Target::Ios);
+    cx.simulate_input(NAME);
+    ios.remove_ios_models(); // The selected model disappears before execution.
+    click(cx, "studio-dialog-submit");
+    assert_draft(cx, None);
+    inspect(&view, cx, |s, _| {
+        assert!(s.studio.dialog_error.is_some());
+        let catalog = s.studio.ios.catalog.as_ref().unwrap().as_ref().unwrap();
+        assert!(
+            catalog
+                .iter()
+                .any(|item| item.id == IOS && item.installed && item.profiles.is_empty())
+        );
+        assert!(
+            catalog
+                .iter()
+                .all(|item| !item.installed || item.profiles.is_empty())
+        );
+    });
+    assert_create_blocked(cx, None);
+
+    ios.clear_runtimes();
+    refresh_catalog(cx);
+    inspect(&view, cx, |s, _| {
+        assert!(matches!(&s.studio.ios.catalog, Some(Ok(items)) if items.is_empty()));
+    });
+    assert_create_blocked(cx, None);
+
+    ios.replace_phone_with_tablet();
+    refresh_catalog(cx);
+    inspect(&view, cx, |s, _| {
+        let catalog = s.studio.ios.catalog.as_ref().unwrap().as_ref().unwrap();
+        let runtime = catalog.iter().find(|item| item.id == IOS).unwrap();
+        assert!(runtime.installed);
+        let [profile] = runtime.profiles.as_slice() else {
+            panic!("expected exactly one compatible model");
+        };
+        assert_eq!(profile.id, TABLET);
+    });
+    assert_create_blocked(cx, None);
+    click(cx, "studio-images");
+    click(
+        cx,
+        "studio-create-image-com.apple.CoreSimulator.SimRuntime.iOS-18-1",
+    );
+    assert_create_blocked(cx, Some(IOS));
+    click(cx, "studio-profiles");
+    click(
+        cx,
+        "studio-create-profile-com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro",
+    );
+    click(cx, "studio-dialog-submit");
+    target(&view, cx, Resource::Devices(Target::Ios));
+    inventory_contains(&view, cx, NAME);
+    ios.assert_launches(&[json!(["simctl", "create", NAME, TABLET, IOS])]);
+}
+
+#[gpui::test]
 fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestAppContext) {
     let android = AndroidFixture::new();
     android.seed_running();

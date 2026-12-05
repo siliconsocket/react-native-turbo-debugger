@@ -101,6 +101,17 @@ impl Fixture {
         });
     }
 
+    pub(crate) fn remove_ios_models(&self) {
+        self.change_inventory(|snapshot| {
+            assert_eq!(snapshot["runtimes"][0]["identifier"], IOS);
+            snapshot["runtimes"][0]["supportedDeviceTypes"] = json!([]);
+        });
+    }
+
+    pub(crate) fn clear_runtimes(&self) {
+        self.change_inventory(|snapshot| snapshot["runtimes"] = json!([]));
+    }
+
     fn change_inventory(&self, change: impl FnOnce(&mut Value)) {
         let mut snapshot = serde_json::from_str(SOURCE).unwrap();
         change(&mut snapshot);
@@ -113,6 +124,13 @@ impl Fixture {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    pub(crate) fn list_call_count(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|call| call[0] == json!(["simctl", "list", "-j"]))
+            .count()
     }
 
     pub(crate) fn assert_launches(&self, expected: &[Value]) {
