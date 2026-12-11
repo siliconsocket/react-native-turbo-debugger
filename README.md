@@ -24,7 +24,7 @@ The desktop offers two interfaces, chosen in **Settings** and saved for the next
 
 In Tidepool, the window has a top bar with the device, app and connection status, a plugin rail, the selected plugin and a status bar. It follows the macOS light or dark appearance, and the moon button switches between them.
 
-The **Device** and **App** pickers list every session captured during the run. When another app or device connects, the previous session stays available for inspection and the new one opens. Live updates keep reaching the connected session while you inspect an earlier one.
+The **Device** and **App** pickers list every session captured during the run. When the same app reconnects from the same device, the App picker numbers each run (`run 1`, `run 2`) so every session stays reachable. When another app or device connects, the previous session stays available for inspection and the new one opens. Live updates keep reaching the connected session while you inspect an earlier one.
 
 - **Network** lists requests newest first. Filter by URL, method or status, then select a request to see its overview and timing, response body and related events.
 - **Logs** merges the JS and native streams. Filter by text, channel or level, and click an entry with arguments to expand them.

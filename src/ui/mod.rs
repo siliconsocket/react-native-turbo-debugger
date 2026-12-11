@@ -9,7 +9,7 @@ mod theme;
 pub use theme::Assets;
 
 use crate::{
-    app::{Capture, History},
+    app::{Capture, History, SessionEntry},
     bridge, mock,
     session::*,
 };
@@ -769,76 +769,21 @@ impl Debugger {
     }
 
     /// Sessions offered by a picker: slot to show, label, detail and whether it is on screen.
-    fn picker_options(&self, kind: Picker) -> Vec<(Option<usize>, String, String, bool)> {
-        let current = &self.history.current.session;
-        let sessions = self.history.sessions();
-        let key = |session: &Session| match kind {
-            Picker::Device => session.device.clone(),
-            Picker::App => session.app.clone(),
-        };
-        let candidates: Vec<_> = sessions
-            .iter()
-            .filter(|entry| kind == Picker::Device || entry.session.device == current.device)
-            .collect();
-        let mut options: Vec<(Option<usize>, String, String, bool)> = Vec::new();
-        for entry in &candidates {
-            let label = key(entry.session);
-            if options.iter().any(|(_, existing, ..)| *existing == label) {
-                continue;
-            }
-            let matching: Vec<_> = candidates
-                .iter()
-                .filter(|other| key(other.session) == label)
-                .collect();
-            let on_screen = matching.iter().any(|other| other.slot.is_none());
-            // Prefer the session on screen, then the one receiving updates, then the newest.
-            let slot = if on_screen {
-                None
-            } else {
-                matching
-                    .iter()
-                    .find(|other| other.receiving)
-                    .or(matching.last())
-                    .and_then(|other| other.slot)
-            };
-            let live = matching
-                .iter()
-                .any(|other| other.receiving && other.connected);
-            let state = if live {
-                "● Live".to_owned()
-            } else if !self.live {
-                "Demo session".to_owned()
-            } else {
-                "Ended".to_owned()
-            };
-            let detail = match kind {
-                Picker::Device => {
-                    let mut apps: Vec<_> = matching
-                        .iter()
-                        .map(|other| other.session.app.clone())
-                        .collect();
-                    apps.dedup();
-                    format!("{state} · {}", apps.join(", "))
-                }
-                Picker::App => {
-                    let events: usize = matching
-                        .iter()
-                        .map(|other| other.session.events.len())
-                        .sum();
-                    format!("{state} · {events} events")
-                }
-            };
-            options.push((slot, label, detail, on_screen));
-        }
-        options
+    fn picker_options(&self, kind: Picker) -> Vec<PickerOption> {
+        picker_options(kind, &self.history.sessions(), self.live)
     }
 
     fn picker(&self, kind: Picker, cx: &mut Context<Self>) -> Stateful<Div> {
-        let session = &self.history.current.session;
-        let (label, value) = match kind {
-            Picker::Device => ("Device", session.device.clone()),
-            Picker::App => ("App", session.app.clone()),
+        let label = match kind {
+            Picker::Device => "Device",
+            Picker::App => "App",
         };
+        let value = self
+            .picker_options(kind)
+            .into_iter()
+            .find(|option| option.selected)
+            .map(|option| option.label)
+            .unwrap_or_default();
         let open = self.menu == Some(kind);
         row()
             .id(SharedString::from(format!("picker-{label}")))
@@ -909,7 +854,16 @@ impl Debugger {
             .rounded(px(8.))
             .shadow_lg()
             .occlude();
-        for (index, (slot, label, detail, selected)) in options.into_iter().enumerate() {
+        for (
+            index,
+            PickerOption {
+                slot,
+                label,
+                detail,
+                selected,
+            },
+        ) in options.into_iter().enumerate()
+        {
             let live = detail.starts_with('●');
             menu = menu.child(
                 row()
@@ -1451,6 +1405,113 @@ fn move_in(ids: &[String], selected: &mut Option<String>, delta: isize) {
     *selected = Some(ids[next].clone());
 }
 
+/// A row in the Device or App picker. `slot` is the archive slot to show, or `None` for the session
+/// on screen.
+#[derive(Debug, PartialEq)]
+struct PickerOption {
+    slot: Option<usize>,
+    label: String,
+    detail: String,
+    selected: bool,
+}
+
+/// Device rows group every session from one device. App rows list each session on the current device
+/// separately, numbering repeated runs of the same app so every session stays reachable.
+fn picker_options(kind: Picker, sessions: &[SessionEntry], live_bridge: bool) -> Vec<PickerOption> {
+    let Some(current) = sessions.iter().find(|entry| entry.slot.is_none()) else {
+        return Vec::new();
+    };
+    let state = |entries: &[&SessionEntry]| {
+        if entries
+            .iter()
+            .any(|entry| entry.receiving && entry.connected)
+        {
+            "● Live"
+        } else if !live_bridge {
+            "Demo session"
+        } else {
+            "Ended"
+        }
+    };
+    match kind {
+        Picker::Device => {
+            let mut options: Vec<PickerOption> = Vec::new();
+            for entry in sessions {
+                let label = &entry.session.device;
+                if options.iter().any(|option| option.label == *label) {
+                    continue;
+                }
+                let matching: Vec<_> = sessions
+                    .iter()
+                    .filter(|other| other.session.device == *label)
+                    .collect();
+                let selected = matching.iter().any(|other| other.slot.is_none());
+                // Prefer the session on screen, then the one receiving updates, then the newest.
+                let slot = if selected {
+                    None
+                } else {
+                    matching
+                        .iter()
+                        .find(|other| other.receiving)
+                        .or(matching.last())
+                        .and_then(|other| other.slot)
+                };
+                let mut apps: Vec<_> = matching
+                    .iter()
+                    .map(|other| other.session.app.clone())
+                    .collect();
+                apps.dedup();
+                options.push(PickerOption {
+                    slot,
+                    label: label.clone(),
+                    detail: format!("{} · {}", state(&matching), apps.join(", ")),
+                    selected,
+                });
+            }
+            options
+        }
+        Picker::App => {
+            let on_device: Vec<_> = sessions
+                .iter()
+                .filter(|entry| entry.session.device == current.session.device)
+                .collect();
+            on_device
+                .iter()
+                .map(|entry| {
+                    let runs: Vec<_> = on_device
+                        .iter()
+                        .filter(|other| other.session.app == entry.session.app)
+                        .collect();
+                    let label = if runs.len() > 1 {
+                        let run = runs
+                            .iter()
+                            .position(|other| other.slot == entry.slot)
+                            .unwrap_or(0);
+                        format!("{} · run {}", entry.session.app, run + 1)
+                    } else {
+                        entry.session.app.clone()
+                    };
+                    PickerOption {
+                        slot: entry.slot,
+                        label,
+                        detail: format!(
+                            "{} · {} event{}",
+                            state(&[*entry]),
+                            entry.session.events.len(),
+                            if entry.session.events.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        ),
+                        selected: entry.slot.is_none(),
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
 impl Render for Debugger {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_theme(window, cx);
@@ -1532,7 +1593,11 @@ impl Debugger {
 
 #[cfg(test)]
 mod tests {
-    use super::{Layout, Prefs};
+    use super::{Layout, Picker, PickerOption, Prefs, picker_options};
+    use crate::{
+        app::{Capture, History},
+        bridge::{Message, Update},
+    };
 
     #[test]
     fn prefs_round_trip_and_tolerate_missing_fields() {
@@ -1544,5 +1609,58 @@ mod tests {
         assert_eq!(json, r#"{"layout":"industrial","dark":false}"#);
         let empty: Prefs = serde_json::from_str("{}").unwrap();
         assert!(empty.layout.is_none() && empty.dark.is_none());
+    }
+
+    #[test]
+    fn every_run_of_the_same_app_and_device_can_be_reopened() {
+        let hello = || {
+            Update::Message(Message::Hello {
+                version: 1,
+                app: "Demo".into(),
+                device: "iPhone".into(),
+                platform: "iOS".into(),
+            })
+        };
+        let start = |id: &str| {
+            Update::Message(Message::Start {
+                id: id.into(),
+                at_ms: 1,
+                method: "GET".into(),
+                path: format!("localhost/{id}"),
+                correlation_id: None,
+            })
+        };
+        let mut history = History::new(Capture::live());
+        history.ingest(hello());
+        history.ingest(start("first"));
+        history.ingest(Update::Disconnected);
+        history.ingest(hello());
+        history.ingest(start("second"));
+
+        let apps = |history: &History| picker_options(Picker::App, &history.sessions(), true);
+        let options = apps(&history);
+        let labels: Vec<_> = options.iter().map(|option| option.label.as_str()).collect();
+        assert_eq!(labels, ["Demo · run 1", "Demo · run 2"]);
+        assert_eq!(
+            options[1],
+            PickerOption {
+                slot: None,
+                label: "Demo · run 2".into(),
+                detail: "● Live · 1 event".into(),
+                selected: true,
+            }
+        );
+        let devices = picker_options(Picker::Device, &history.sessions(), true);
+        assert_eq!(devices.len(), 1);
+
+        let mut opened = Vec::new();
+        for run in 0..2 {
+            if let Some(slot) = apps(&history)[run].slot {
+                history.show(slot);
+            }
+            assert!(apps(&history)[run].selected);
+            opened.push(history.current.session.events[0].id.clone());
+        }
+        assert_eq!(opened, ["first", "second"]);
     }
 }
