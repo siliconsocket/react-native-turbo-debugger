@@ -359,7 +359,7 @@ impl Debugger {
                 )
             })
             .collect();
-        if !self.history.current.stopped {
+        if !self.history.stopped() {
             commands.push((
                 Command::TogglePause,
                 if self.history.current.pinned.is_some() {
@@ -390,7 +390,7 @@ impl Debugger {
             "Logs".into(),
             "logs",
         ));
-        if !self.live && !self.history.current.stopped && self.history.current.connected {
+        if !self.live && !self.history.stopped() && self.history.current.connected {
             commands.push((
                 Command::DemoEvent,
                 "Append a demo state event".into(),
@@ -428,7 +428,7 @@ impl Debugger {
         match command {
             Command::Open(view) => self.open(view),
             Command::TogglePause => self.toggle_pause(),
-            Command::Stop => self.history.current.stopped = true,
+            Command::Stop => self.history.stop(),
             Command::SwitchLayout => self.set_layout(Layout::Industrial),
             Command::FailedRequests => {
                 self.net_status = 2;
@@ -508,7 +508,7 @@ impl Debugger {
     }
 
     fn pause_btn(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        (!self.history.current.stopped).then(|| {
+        (!self.history.stopped()).then(|| {
             let paused = self.history.current.pinned.is_some();
             self.btn(
                 "pause",
@@ -523,14 +523,14 @@ impl Debugger {
     fn stop_btn(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         self.btn(
             "stop",
-            if self.history.current.stopped {
+            if self.history.stopped() {
                 "■ Stopped"
             } else {
                 "■ Stop"
             },
             Btn::Default,
             cx,
-            |s, _, _| s.history.current.stopped = true,
+            |s, _, _| s.history.stop(),
         )
     }
 
@@ -1232,7 +1232,7 @@ impl Debugger {
     }
 
     fn status_bar(&self) -> Div {
-        let (label, recording) = if self.history.current.stopped {
+        let (label, recording) = if self.history.stopped() {
             ("Stopped", false)
         } else if self.history.current.pinned.is_some() {
             ("Paused", false)

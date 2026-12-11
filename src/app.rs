@@ -342,6 +342,27 @@ impl History {
         }
     }
 
+    /// The session that bridge updates reach, whether or not it is on screen.
+    fn receiving(&self) -> &Capture {
+        match self.sink {
+            None => &self.current,
+            Some(index) => &self.archive[index].1,
+        }
+    }
+
+    /// Stops the session receiving bridge updates, even while an archived one is on screen.
+    pub fn stop(&mut self) {
+        match self.sink {
+            None => self.current.stopped = true,
+            Some(index) => self.archive[index].1.stopped = true,
+        }
+    }
+
+    /// Whether capture has stopped. Reflects the receiving session, not the one on screen.
+    pub fn stopped(&self) -> bool {
+        self.receiving().stopped
+    }
+
     fn trim(&mut self) {
         while self.archive.len() > ARCHIVED_SESSIONS {
             let oldest = self
@@ -626,5 +647,68 @@ mod tests {
             }));
         }
         assert_eq!(history.sessions().len(), 1);
+    }
+
+    #[test]
+    fn stopping_from_an_archived_session_stops_the_receiving_one() {
+        use serde_json::json;
+
+        let hello = |device: &str| {
+            Update::Message(Message::Hello {
+                version: 1,
+                app: "Demo".into(),
+                device: device.into(),
+                platform: "iOS".into(),
+            })
+        };
+        let start = |id: &str| {
+            Update::Message(Message::Start {
+                id: id.into(),
+                at_ms: 1,
+                method: "GET".into(),
+                path: "localhost/demo".into(),
+                correlation_id: None,
+            })
+        };
+        let mut history = History::new(Capture::live());
+        history.ingest(hello("PhoneA"));
+        history.ingest(start("a"));
+        history.ingest(hello("PhoneB"));
+        history.ingest(start("b"));
+        let phone_a = history.sessions()[0].slot.unwrap();
+        history.show(phone_a);
+        assert!(history.current.session.device.starts_with("PhoneA"));
+
+        history.stop();
+        assert!(history.stopped());
+        assert!(
+            !history.current.stopped,
+            "the archived session on screen is not the one stopped"
+        );
+        history.ingest(start("late"));
+        history.ingest(Update::Message(Message::State {
+            at_ms: 2,
+            transition: Box::new(StateTransition {
+                source: "zustand".into(),
+                store: "counter".into(),
+                action: "Increment".into(),
+                before: json!(0),
+                after: json!(1),
+                payload: None,
+                correlation_id: None,
+            }),
+        }));
+
+        let events: Vec<_> = history
+            .sessions()
+            .iter()
+            .map(|entry| entry.session.events.len())
+            .collect();
+        assert_eq!(events, [1, 1]);
+        let phone_b = history.sessions()[1].slot.unwrap();
+        history.show(phone_b);
+        assert!(history.current.session.device.starts_with("PhoneB"));
+        assert!(history.stopped() && history.current.stopped);
+        assert_eq!(history.current.session.events[0].id, "b");
     }
 }

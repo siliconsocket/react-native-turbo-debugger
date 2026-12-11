@@ -41,7 +41,7 @@ impl Debugger {
             );
         }
         let mut tools: Vec<AnyElement> = Vec::new();
-        if !self.live && !self.history.current.stopped && self.history.current.connected {
+        if !self.live && !self.history.stopped() && self.history.current.connected {
             tools.push(
                 self.btn("append", "+ Demo event", Btn::Default, cx, |s, _, _| {
                     s.history.current.append()

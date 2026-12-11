@@ -265,45 +265,42 @@ impl Debugger {
                     }))
                 },
             )
-            .when(
-                view != IView::Settings && !self.history.current.stopped,
-                |d| {
-                    d.child(self.button(
-                        "pause",
-                        if self.history.current.pinned.is_some() {
-                            "▶ Resume"
+            .when(view != IView::Settings && !self.history.stopped(), |d| {
+                d.child(self.button(
+                    "pause",
+                    if self.history.current.pinned.is_some() {
+                        "▶ Resume"
+                    } else {
+                        "Ⅱ Pause"
+                    },
+                    true,
+                    cx,
+                    |s, _| {
+                        if s.history.current.pinned.is_some() {
+                            s.history.current.pinned = None
                         } else {
-                            "Ⅱ Pause"
-                        },
-                        true,
-                        cx,
-                        |s, _| {
-                            if s.history.current.pinned.is_some() {
-                                s.history.current.pinned = None
-                            } else {
-                                s.history.current.pin(s.history.current.newest())
-                            }
-                        },
-                    ))
-                },
-            )
+                            s.history.current.pin(s.history.current.newest())
+                        }
+                    },
+                ))
+            })
             .when(view != IView::Settings, |d| {
                 d.child(self.button(
                     "stop",
-                    if self.history.current.stopped {
+                    if self.history.stopped() {
                         "■ Stopped"
                     } else {
                         "■ Stop"
                     },
                     false,
                     cx,
-                    |s, _| s.history.current.stopped = true,
+                    |s, _| s.history.stop(),
                 ))
             })
             .when(
                 view != IView::Settings
                     && !self.live
-                    && !self.history.current.stopped
+                    && !self.history.stopped()
                     && self.history.current.connected,
                 |d| {
                     d.child(self.button("append", "+ Demo event", false, cx, |s, _| {
