@@ -18,6 +18,7 @@ Start the desktop with `RNTD_LIVE=1 cargo run --locked` to listen on port 7410. 
 | Session data and wire protocol | [Session types](../src/session.rs), [bridge](../src/bridge.rs), and [demo source](../src/mock.rs) | IDs are stable within a session and timestamps are elapsed milliseconds. The bridge accepts version 1 Network clients and state transitions up to 16 KiB. Related events share an explicit correlation ID. |
 | Capture and inspection | [Capture model](../src/app.rs) | Revisions are tracked per session, source, and store or atom. Pausing pins the visible cursor while capture continues. Stopping preserves captured data for inspection. |
 | Desktop shell | [Startup](../src/main.rs) and [workspace](../src/ui/mod.rs) | macOS owns the window controls. Panel expansion fills the workspace and preserves selection and filters on restore. |
+| Devices | [Workspace](../src/ui/studio.rs), [Android](../src/studio_android.rs), and [iOS](../src/studio_ios.rs) | The existing Devices entry uses independent first-party platform providers. Inventory and catalog reads run off the UI thread; successful actions refresh the selected resource. |
 | Instruments | [Console](../src/ui/console.rs) and [State Investigation](../src/ui/investigation.rs) | The three source switches filter the state history. If a switch hides the selection, the inspector uses the newest visible transition or shows an empty state. |
 | Appearance | [Theme](../src/ui/theme.rs), [tokens](../assets/tokens.json), and [code renderer](../src/ui/code.rs) | Snapshots, response bodies, and log arguments use selectable, Monokai-inspired JSON rendering. |
 
@@ -29,6 +30,8 @@ Start the desktop with `RNTD_LIVE=1 cargo run --locked` to listen on port 7410. 
 4. Expand and restore each panel. Try **Esc** as well as **Restore**. At 1024 × 700, switch log channels and open the event details drawer. At 1280 × 800 and 1440 × 900, compare both views with the [window captures](../README.md#window-captures).
 5. Enter fullscreen with the native green window button and exit. Confirm the original window size returns and the macOS controls remain visible and usable.
 
-## Verification
+### Validate Devices
 
-The Rust tests cover correlation, retry metadata, wire framing, state revisions, and cursor and selection behavior. The Trailhead walkthrough exercises the desktop without a mobile app. The runbook covers the four live mobile cases and the Release checks. [Desktop commands](../CONTRIBUTING.md#check-desktop-changes) · [Mobile test runbook](NETWORK_TEST_RUNBOOK.md)
+Run `cargo test --locked` for the headless GPUI and disposable command-fixture checks. Use the [native desktop smoke walkthrough](DEVICE_STUDIO_UI.md#native-desktop-smoke) for the separate screenshot comparison. Neither run requires downloading images, creating or changing real devices, or sending a capture event from a phone.
+
+Live readiness is a separate check, not implied by the fixtures. With explicitly authorized, existing test targets, compare Android inventory with the selected Android SDK emulator's `-list-avds` and iOS with the same Xcode context's `xcrun simctl list -j`. Match the exact AVD to its emulator serial and measure its API; match the exact iOS UUID and measure its runtime. Do not substitute another target. Start and Stop acknowledgements do not prove device readiness. The iOS actions do not launch or select Simulator windows. A timeout may have succeeded; refresh and verify the exact target before retrying. Report which operations were actually run.

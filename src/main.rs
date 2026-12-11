@@ -1,10 +1,10 @@
 use gpui::*;
 use gpui_component::{Root, Theme, ThemeMode};
-use react_native_turbo_debugger::ui::Debugger;
+use react_native_turbo_debugger::ui::{Debugger, StudioAssets};
 use std::borrow::Cow;
 
 fn main() {
-    Application::new().run(|cx| {
+    Application::new().with_assets(StudioAssets).run(|cx| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let fonts: &[&'static [u8]] = &[
@@ -35,7 +35,13 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| Debugger::new(window, cx));
+                let view = cx.new(|cx| {
+                    if std::env::var("RNTD_STUDIO_DEMO").as_deref() == Ok("1") {
+                        Debugger::with_demo_studio(window, cx)
+                    } else {
+                        Debugger::new(window, cx)
+                    }
+                });
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )

@@ -46,7 +46,7 @@ impl Debugger {
     }
     fn timeline(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let end = self.interval();
-        let offset = if width < 1280. { 52. } else { 168. } + 25.;
+        let offset = if width < 1280. { 88. } else { 168. } + 25.;
         let track_width = width - offset - 25.;
         let mut track = div()
             .id("time-track")

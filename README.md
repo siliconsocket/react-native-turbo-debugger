@@ -18,6 +18,15 @@ Install the debug package from a local npm tarball, configure the app's Debug bu
 
 To reproduce the four iOS and Android cases and verify that Release builds exclude the collector, follow the [network and state test runbook](docs/NETWORK_TEST_RUNBOOK.md).
 
+### Manage local virtual devices (optional)
+
+Open **Devices** in the debugger window. **Virtual devices** and **System images** each have **Android** and **iOS** tabs. Start an existing device or use **Create device** to choose a platform, installed image or runtime, compatible hardware profile or model, and a name. Creating a device does not start it or attach the capture session.
+
+- **Android:** Install the Android Studio SDK emulator. Set `ANDROID_HOME` or `ANDROID_SDK_ROOT` to the SDK root, or put the emulator directory on `PATH`. This uses the normal AVD lookup; use `ANDROID_AVD_HOME` to select an existing AVD directory. Catalog and creation require the SDK Command-line Tools. Android image installation may require accepting the license separately in Android Studio. Stop Android emulators in Android Studio. The debugger can start them and display their state.
+- **iOS:** Install full Xcode and select it in **Xcode → Settings → Locations**, or set an absolute `DEVELOPER_DIR` when launching the debugger. Inventory, boot, shutdown and creation use that Xcode's `simctl`. To view a running device, open Simulator from Xcode and select the device there; the debugger does not open or select Simulator windows. Only installed, available runtimes with confirmed compatible models support creation. Install runtimes in **Xcode → Settings → Components**; downloading iOS runtimes is not supported in the debugger.
+
+Tool availability and errors are independent by platform. A start or stop acknowledgement is not a readiness check; refresh and verify the exact target before retrying. To explore without invoking either SDK, use `RNTD_LIVE=0 RNTD_STUDIO_DEMO=1 cargo run --locked`. See the [Devices walkthrough](docs/DEVICE_STUDIO_UI.md).
+
 ## Inspect the demo
 
 - **Expand** fills the workspace with the selected panel. **Restore** or **Esc** returns to the split layout, keeping the current selection and filters.
