@@ -894,8 +894,13 @@ impl Debugger {
         let open = self.menu == Some(kind);
         row()
             .id(SharedString::from(format!("picker-{label}")))
+            .debug_selector(move || format!("picker-{label}"))
             .relative()
-            .flex_none()
+            // Long device and app names truncate so the palette and theme
+            // buttons stay on screen at the minimum window width.
+            .flex_shrink()
+            .min_w(px(96.))
+            .max_w(px(240.))
             .items_end()
             .gap_2()
             .px(px(10.))
@@ -908,6 +913,7 @@ impl Debugger {
             .when(!open, |d| d.hover(|s| s.border_color(color("line-2"))))
             .child(
                 col()
+                    .flex_1()
                     .gap(px(2.))
                     .child(
                         div()
@@ -920,7 +926,7 @@ impl Debugger {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .line_height(px(16.))
-                            .whitespace_nowrap()
+                            .truncate()
                             .child(value),
                     ),
             )
@@ -1100,6 +1106,7 @@ impl Debugger {
                     .text_color(fg)
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
                     .child(
                         div()
                             .size(px(7.))
@@ -1122,18 +1129,22 @@ impl Debugger {
                     cx,
                     |s, window, cx| s.open_palette(window, cx),
                 )
+                .debug_selector(|| "open-palette".to_owned())
                 .min_w(px(200.))
                 .justify_between()
                 .font_weight(FontWeight::NORMAL)
                 .child(kbd("⌘K")),
             )
-            .child(self.btn(
-                "theme",
-                icon("moon", 14.).text_color(color("muted")),
-                Btn::Default,
-                cx,
-                |s, _, _| s.set_theme(Some(!is_dark())),
-            ))
+            .child(
+                self.btn(
+                    "theme",
+                    icon("moon", 14.).text_color(color("muted")),
+                    Btn::Default,
+                    cx,
+                    |s, _, _| s.set_theme(Some(!is_dark())),
+                )
+                .debug_selector(|| "theme".to_owned()),
+            )
     }
 
     fn rail(&self, cx: &mut Context<Self>) -> Div {

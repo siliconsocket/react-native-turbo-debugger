@@ -1030,3 +1030,63 @@ fn tidepool_opens_devices_from_the_rail_and_escape_returns(cx: &mut TestAppConte
         assert!(!s.devices_view());
     });
 }
+
+#[gpui::test]
+fn tidepool_top_bar_keeps_its_actions_on_screen_with_long_names(cx: &mut TestAppContext) {
+    use crate::{
+        bridge::{Message, Update},
+        ui::{Layout, Startup, View},
+    };
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Light, None, cx);
+    });
+    let mut debugger = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let startup = Startup {
+            live: true,
+            scenario: String::new(),
+            layout: Layout::Tidepool,
+            dark: Some(false),
+            view: View::Network,
+            industrial_view: IView::Console,
+        };
+        let view =
+            cx.new(|cx| Debugger::with_startup(window, cx, super::demo::providers(), startup));
+        debugger = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = debugger.unwrap();
+    cx.simulate_resize(size(px(1024.), px(700.)));
+    view.update(cx, |s, cx| {
+        s.history.ingest(Update::Message(Message::Hello {
+            version: 1,
+            app: "Acme Commerce Internal QA".into(),
+            device: "iPhone 16 Pro Max Simulator".into(),
+            platform: "iOS".into(),
+        }));
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let bounds = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"))
+    };
+    let app = bounds(cx, "picker-App");
+    let palette = bounds(cx, "open-palette");
+    let theme = bounds(cx, "theme");
+    assert!(
+        app.right() <= palette.left(),
+        "pickers overlap the palette button"
+    );
+    assert!(
+        palette.size.width >= px(200.),
+        "the palette button keeps its width"
+    );
+    assert!(
+        theme.right() <= px(1024.),
+        "the theme button stays in the window"
+    );
+}
