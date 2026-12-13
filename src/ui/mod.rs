@@ -6,19 +6,21 @@ mod settings;
 mod store;
 mod theme;
 
+pub use industrial::StudioAssets;
 pub use theme::Assets;
 
 use crate::{
     app::{Capture, History, SessionEntry},
     bridge, mock,
     session::*,
+    studio::StudioProviders,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
     Theme, ThemeMode,
     input::{Input, InputEvent, InputState},
 };
-use industrial::{IView, Panel};
+use industrial::{IView, Panel, studio::Studio};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 use theme::*;
@@ -35,12 +37,12 @@ impl Layout {
         (
             Layout::Tidepool,
             "Tidepool",
-            "Plugin rail with Network, Logs and Store, light and dark themes and a command palette.",
+            "Plugin rail with Network, Logs, Store and Devices, light and dark themes and a command palette.",
         ),
         (
             Layout::Industrial,
             "Industrial",
-            "Session Console and State Investigation instruments with a time ruler, from the original handoff.",
+            "Session Console and State Investigation instruments with a time ruler, from the original handoff, plus Devices.",
         ),
     ];
 }
@@ -88,11 +90,12 @@ enum View {
     Storage,
     Performance,
     Crashes,
+    Devices,
     Settings,
 }
 
 /// Plugin rail entries: view, label, icon and group.
-const PLUGINS: [(View, &str, &str, &str); 7] = [
+const PLUGINS: [(View, &str, &str, &str); 8] = [
     (View::Network, "Network", "net", "Inspection"),
     (View::Layout, "Layout", "layout", "Inspection"),
     (View::Logs, "Logs", "logs", "Inspection"),
@@ -100,7 +103,11 @@ const PLUGINS: [(View, &str, &str, &str); 7] = [
     (View::Storage, "AsyncStorage", "storage", "State"),
     (View::Performance, "Performance", "perf", "Quality"),
     (View::Crashes, "Crashes", "crash", "Quality"),
+    (View::Devices, "Devices", "devices", "Workspace"),
 ];
+
+/// Width of the Tidepool plugin rail.
+const RAIL_WIDTH: f32 = 212.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Picker {
@@ -129,16 +136,21 @@ enum Btn {
 }
 
 pub struct Debugger {
+    studio: Studio,
     history: History,
     menu: Option<Picker>,
     live: bool,
     bridge_error: bool,
     view: View,
+    /// The Tidepool view to return to when Escape leaves Devices.
+    view_back: View,
     layout: Layout,
     dark: Option<bool>,
     applied: Option<(Layout, bool)>,
     maximized: Option<Panel>,
     industrial_view: IView,
+    /// The Industrial view to return to when Escape leaves Devices.
+    industrial_back: IView,
     tab: usize,
     native: bool,
     drawer: bool,
@@ -161,10 +173,104 @@ pub struct Debugger {
     focus: FocusHandle,
 }
 
+/// How the debugger starts: capture source, layout and first views.
+struct Startup {
+    live: bool,
+    scenario: String,
+    layout: Layout,
+    dark: Option<bool>,
+    view: View,
+    industrial_view: IView,
+}
+
+impl Startup {
+    /// Reads the `RNTD_*` variables, falling back to the saved preferences.
+    fn from_env() -> Self {
+        let prefs = Prefs::load();
+        let view = std::env::var("RNTD_VIEW").ok();
+        Self {
+            live: std::env::var("RNTD_LIVE").as_deref() == Ok("1"),
+            scenario: std::env::var("RNTD_SCENARIO").unwrap_or_default(),
+            layout: match std::env::var("RNTD_LAYOUT").as_deref() {
+                Ok("industrial") => Layout::Industrial,
+                Ok("tidepool") => Layout::Tidepool,
+                _ => prefs.layout.unwrap_or(Layout::Industrial),
+            },
+            dark: match std::env::var("RNTD_THEME").as_deref() {
+                Ok("light") => Some(false),
+                Ok("dark") => Some(true),
+                _ => prefs.dark,
+            },
+            view: match view.as_deref() {
+                Some("state" | "store") => View::Store,
+                Some("logs") => View::Logs,
+                Some("layout") => View::Layout,
+                Some("settings") => View::Settings,
+                _ => View::Network,
+            },
+            industrial_view: match view.as_deref() {
+                Some("state" | "store") => IView::State,
+                Some("settings") => IView::Settings,
+                _ => IView::Console,
+            },
+        }
+    }
+}
+
 impl Debugger {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let scenario = std::env::var("RNTD_SCENARIO").unwrap_or_default();
-        let live = std::env::var("RNTD_LIVE").as_deref() == Ok("1");
+        Self::with_studio(window, cx, StudioProviders::local())
+    }
+
+    /// Injects the independently configured Devices platform slots. Constructing the debugger
+    /// does not access either provider.
+    pub fn with_studio(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        providers: StudioProviders,
+    ) -> Self {
+        Self::with_startup(window, cx, providers, Startup::from_env())
+    }
+
+    /// A deterministic Industrial debugger for tests: no environment or saved preferences.
+    #[cfg(test)]
+    fn with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        providers: StudioProviders,
+        live: bool,
+        scenario: &str,
+        state_view: bool,
+    ) -> Self {
+        let startup = Startup {
+            live,
+            scenario: scenario.into(),
+            layout: Layout::Industrial,
+            dark: None,
+            view: View::Network,
+            industrial_view: if state_view {
+                IView::State
+            } else {
+                IView::Console
+            },
+        };
+        Self::with_startup(window, cx, providers, startup)
+    }
+
+    fn with_startup(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        providers: StudioProviders,
+        startup: Startup,
+    ) -> Self {
+        let Startup {
+            live,
+            scenario,
+            layout,
+            dark,
+            view,
+            industrial_view,
+        } = startup;
         let mut bridge_error = false;
         let capture = if live {
             match bridge::listen() {
@@ -215,41 +321,24 @@ impl Debugger {
         let log_query = input("Search messages or subsystem…");
         let palette_query = input("Go to a plugin or run an action…");
         let filters = [input("Filter text…"), input("Filter text…")];
-        let prefs = Prefs::load();
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         let focus = cx.focus_handle();
         focus.focus(window);
-        let view = match std::env::var("RNTD_VIEW").as_deref() {
-            Ok("state" | "store") => View::Store,
-            Ok("logs") => View::Logs,
-            Ok("layout") => View::Layout,
-            Ok("settings") => View::Settings,
-            _ => View::Network,
-        };
         Self {
+            studio: Studio::new(providers, window, cx),
             history: History::new(capture),
             menu: None,
             live,
             bridge_error,
             view,
-            layout: match std::env::var("RNTD_LAYOUT").as_deref() {
-                Ok("industrial") => Layout::Industrial,
-                Ok("tidepool") => Layout::Tidepool,
-                _ => prefs.layout.unwrap_or(Layout::Industrial),
-            },
-            dark: match std::env::var("RNTD_THEME").as_deref() {
-                Ok("light") => Some(false),
-                Ok("dark") => Some(true),
-                _ => prefs.dark,
-            },
+            view_back: view,
+            layout,
+            dark,
             applied: None,
             maximized: None,
-            industrial_view: match std::env::var("RNTD_VIEW").as_deref() {
-                Ok("state" | "store") => IView::State,
-                Ok("settings") => IView::Settings,
-                _ => IView::Console,
-            },
+            industrial_view,
+            industrial_back: industrial_view,
             tab: 0,
             native: false,
             drawer: false,
@@ -335,7 +424,17 @@ impl Debugger {
     }
 
     fn open(&mut self, view: View) {
+        self.studio.leave();
         self.view = view;
+    }
+
+    /// Opens any Tidepool view, including Devices, which needs a context to start its reads.
+    fn open_in(&mut self, view: View, cx: &mut Context<Self>) {
+        if view == View::Devices {
+            self.enter_studio(cx);
+        } else {
+            self.open(view);
+        }
     }
 
     fn toggle_pause(&mut self) {
@@ -426,7 +525,7 @@ impl Debugger {
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            Command::Open(view) => self.open(view),
+            Command::Open(view) => self.open_in(view, cx),
             Command::TogglePause => self.toggle_pause(),
             Command::Stop => self.history.stop(),
             Command::SwitchLayout => self.set_layout(Layout::Industrial),
@@ -1053,7 +1152,7 @@ impl Debugger {
         let (errors, warnings) = (level_count("ERROR"), level_count("WARN"));
         let states = self.history.current.visible_states([true; 3]).count();
         let mut rail = col()
-            .w(px(212.))
+            .w(px(RAIL_WIDTH))
             .flex_none()
             .gap(px(14.))
             .px_2()
@@ -1114,7 +1213,7 @@ impl Debugger {
                 .child(div().flex_1().whitespace_nowrap().child(*name))
                 .children(badge)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open(view);
+                    this.open_in(view, cx);
                     cx.notify();
                 }));
             group = group.map(|(heading, d)| (heading, d.child(item)));
@@ -1337,6 +1436,10 @@ impl Debugger {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A Devices dialog owns the keyboard until it closes.
+        if self.studio.modal_open() {
+            return;
+        }
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
         if keystroke.modifiers.platform && key == "k" {
@@ -1375,7 +1478,7 @@ impl Debugger {
                 .ok()
                 .and_then(|n| PLUGINS.get(n.wrapping_sub(1)))
             {
-                self.open(*view);
+                self.open_in(*view, cx);
                 cx.notify();
             }
             return;
@@ -1515,6 +1618,7 @@ fn picker_options(kind: Picker, sessions: &[SessionEntry], live_bridge: bool) ->
 impl Render for Debugger {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_theme(window, cx);
+        self.defer_studio_focus_check(window, cx);
         self.history.current.reconcile_action(self.state_sources);
         match self.layout {
             Layout::Tidepool => self.tidepool(window, cx),
@@ -1532,6 +1636,10 @@ impl Debugger {
             View::Logs => self.logs_view(window, cx),
             View::Store => self.store_view(window, cx),
             View::Settings => self.settings_view(cx),
+            View::Devices => {
+                let width = f32::from(window.viewport_size().width) - RAIL_WIDTH;
+                self.devices_surface(width, window, cx)
+            }
             view => self.placeholder(view),
         };
         col()
@@ -1545,6 +1653,13 @@ impl Debugger {
             .text_color(color("fg"))
             .bg(color("surface"))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.palette.is_none()
+                    && this.devices_view()
+                    && this.studio_key(event, window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 let key = event.keystroke.key.as_str();
                 let palette_key =
                     this.palette.is_some() && matches!(key, "escape" | "up" | "down" | "enter");

@@ -34,7 +34,13 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(|cx| Debugger::new(window, cx));
+                let view = cx.new(|cx| {
+                    if std::env::var("RNTD_STUDIO_DEMO").as_deref() == Ok("1") {
+                        Debugger::with_demo_studio(window, cx)
+                    } else {
+                        Debugger::new(window, cx)
+                    }
+                });
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )

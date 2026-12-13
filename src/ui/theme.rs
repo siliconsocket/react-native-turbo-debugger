@@ -43,7 +43,7 @@ pub fn color(name: &str) -> Hsla {
     palette_color(name, is_dark())
 }
 
-const ICONS: [(&str, &[u8]); 15] = [
+const ICONS: [(&str, &[u8]); 16] = [
     (
         "icons/gear.svg",
         include_bytes!("../../assets/icons/gear.svg"),
@@ -97,6 +97,10 @@ const ICONS: [(&str, &[u8]); 15] = [
         include_bytes!("../../assets/icons/state.svg"),
     ),
     (
+        "icons/devices.svg",
+        include_bytes!("../../assets/icons/devices.svg"),
+    ),
+    (
         "icons/storage.svg",
         include_bytes!("../../assets/icons/storage.svg"),
     ),
@@ -106,21 +110,23 @@ const ICONS: [(&str, &[u8]); 15] = [
     ),
 ];
 
-/// Serves the embedded interface icons.
+/// Serves the embedded interface icons and the Devices artwork.
 pub struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        Ok(ICONS
-            .iter()
-            .find(|(name, _)| *name == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+        match ICONS.iter().find(|(name, _)| *name == path) {
+            Some((_, bytes)) => Ok(Some(Cow::Borrowed(*bytes))),
+            None => super::StudioAssets.load(path),
+        }
     }
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        Ok(ICONS
+        let mut paths: Vec<_> = ICONS
             .iter()
             .filter(|(name, _)| name.starts_with(path))
             .map(|(name, _)| SharedString::from(*name))
-            .collect())
+            .collect();
+        paths.extend(super::StudioAssets.list(path)?);
+        Ok(paths)
     }
 }
 
