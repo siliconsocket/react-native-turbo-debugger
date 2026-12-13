@@ -63,17 +63,33 @@ impl Prefs {
     }
     fn load() -> Self {
         Self::path()
-            .and_then(|path| std::fs::read(path).ok())
+            .map(|path| Self::load_from(&path))
+            .unwrap_or_default()
+    }
+    fn load_from(path: &std::path::Path) -> Self {
+        std::fs::read(path)
+            .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
-    fn save(&self) {
-        let Some(path) = Self::path() else { return };
+    /// Changes only the fields `f` sets. A launch override such as `RNTD_LAYOUT`
+    /// applies to this run, so it must not be saved along with an unrelated change.
+    fn update(f: impl FnOnce(&mut Self)) {
+        if let Some(path) = Self::path() {
+            Self::update_at(&path, f);
+        }
+    }
+    fn update_at(path: &std::path::Path, f: impl FnOnce(&mut Self)) {
+        let mut prefs = Self::load_from(path);
+        f(&mut prefs);
+        prefs.save_to(path);
+    }
+    fn save_to(&self, path: &std::path::Path) {
         let result = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|_| {
-                std::fs::write(&path, serde_json::to_vec_pretty(self).unwrap_or_default())
+                std::fs::write(path, serde_json::to_vec_pretty(self).unwrap_or_default())
             });
         if let Err(error) = result {
             eprintln!("Could not save settings to {}: {error}", path.display());
@@ -362,25 +378,17 @@ impl Debugger {
         }
     }
 
-    fn save_prefs(&self) {
-        Prefs {
-            layout: Some(self.layout),
-            dark: self.dark,
-        }
-        .save();
-    }
-
     fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
         self.menu = None;
         self.palette = None;
         self.maximized = None;
-        self.save_prefs();
+        Prefs::update(|prefs| prefs.layout = Some(layout));
     }
 
     fn set_theme(&mut self, dark: Option<bool>) {
         self.dark = dark;
-        self.save_prefs();
+        Prefs::update(|prefs| prefs.dark = dark);
     }
 
     fn sync_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1724,6 +1732,31 @@ mod tests {
         assert_eq!(json, r#"{"layout":"industrial","dark":false}"#);
         let empty: Prefs = serde_json::from_str("{}").unwrap();
         assert!(empty.layout.is_none() && empty.dark.is_none());
+    }
+
+    #[test]
+    fn changing_one_preference_keeps_the_other_saved_value() {
+        let dir = std::env::temp_dir().join(format!("rntd-prefs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        Prefs {
+            layout: Some(Layout::Industrial),
+            dark: None,
+        }
+        .save_to(&path);
+
+        // A run launched with RNTD_LAYOUT=tidepool changes only the theme.
+        Prefs::update_at(&path, |prefs| prefs.dark = Some(true));
+        let saved = Prefs::load_from(&path);
+        assert_eq!(saved.layout, Some(Layout::Industrial));
+        assert_eq!(saved.dark, Some(true));
+
+        // An explicit layout change is still saved, and keeps the theme.
+        Prefs::update_at(&path, |prefs| prefs.layout = Some(Layout::Tidepool));
+        let saved = Prefs::load_from(&path);
+        assert_eq!(saved.layout, Some(Layout::Tidepool));
+        assert_eq!(saved.dark, Some(true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
