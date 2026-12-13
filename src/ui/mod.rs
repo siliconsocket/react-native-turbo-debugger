@@ -1,12 +1,17 @@
 mod code;
 mod console;
 mod investigation;
+mod studio;
+mod studio_art;
 mod theme;
 
+use crate::launcher::LauncherError;
+use crate::studio::StudioProviders;
 use crate::{app::Capture, bridge, mock, session::*};
 use gpui::{prelude::*, *};
 use gpui_component::{Sizable, Theme, input::InputState, switch::Switch};
 use std::collections::HashSet;
+pub use studio_art::StudioAssets;
 use theme::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +25,51 @@ enum Panel {
     Details,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAction {
+    RestorePanel,
+    Navigate { state: bool },
+    SetNative(bool),
+    ToggleDrawer,
+    Move(isize),
+    CloseDrawer,
+}
+
+fn key_action(
+    state_view: bool,
+    devices_view: bool,
+    maximized: bool,
+    platform_modifier: bool,
+    key: &str,
+) -> Option<KeyAction> {
+    if key == "escape" && maximized {
+        return Some(KeyAction::RestorePanel);
+    }
+    let state_visible = state_view && !devices_view;
+    if platform_modifier {
+        return match key {
+            "1" => Some(KeyAction::Navigate { state: false }),
+            "2" => Some(KeyAction::Navigate { state: true }),
+            "j" => Some(KeyAction::SetNative(false)),
+            "n" => Some(KeyAction::SetNative(true)),
+            "d" if state_visible => Some(KeyAction::ToggleDrawer),
+            _ => None,
+        };
+    }
+    if !state_visible {
+        return None;
+    }
+    match key {
+        "up" => Some(KeyAction::Move(-1)),
+        "down" => Some(KeyAction::Move(1)),
+        "escape" => Some(KeyAction::CloseDrawer),
+        _ => None,
+    }
+}
+
 pub struct Debugger {
+    studio: studio::Studio,
+    devices_view: bool,
     maximized: Option<Panel>,
     capture: Capture,
     live: bool,
@@ -38,9 +87,35 @@ pub struct Debugger {
 
 impl Debugger {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_studio(window, cx, StudioProviders::local())
+    }
+
+    /// Inject the independently configured platform slots; constructing the
+    /// debugger does not access either provider.
+    pub fn with_studio(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        providers: StudioProviders,
+    ) -> Self {
+        Self::with_session(
+            window,
+            cx,
+            providers,
+            std::env::var("RNTD_LIVE").as_deref() == Ok("1"),
+            &std::env::var("RNTD_SCENARIO").unwrap_or_default(),
+            std::env::var("RNTD_VIEW").as_deref() == Ok("state"),
+        )
+    }
+
+    fn with_session(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        providers: StudioProviders,
+        live: bool,
+        scenario: &str,
+        state_view: bool,
+    ) -> Self {
         Theme::global_mut(cx).highlight_theme = code::syntax_theme();
-        let scenario = std::env::var("RNTD_SCENARIO").unwrap_or_default();
-        let live = std::env::var("RNTD_LIVE").as_deref() == Ok("1");
         let mut bridge_error = false;
         let capture = if live {
             match bridge::listen() {
@@ -77,7 +152,7 @@ impl Debugger {
             }
             Capture::live()
         } else {
-            let mut capture = Capture::new(mock::scenario(&scenario));
+            let mut capture = Capture::new(mock::scenario(scenario));
             capture.connected = scenario != "disconnected";
             capture
         };
@@ -92,11 +167,13 @@ impl Debugger {
         let focus = cx.focus_handle();
         focus.focus(window);
         Self {
+            studio: studio::Studio::new(providers, window, cx),
+            devices_view: false,
             maximized: None,
             capture,
             live,
             bridge_error,
-            state_view: std::env::var("RNTD_VIEW").as_deref() == Ok("state"),
+            state_view,
             tab: 0,
             native: false,
             drawer: false,
@@ -109,7 +186,9 @@ impl Debugger {
     }
 
     fn navigate(&mut self, state: bool) {
+        self.studio.leave();
         self.maximized = None;
+        self.devices_view = false;
         self.state_view = state;
     }
 
@@ -132,10 +211,13 @@ impl Debugger {
         cx: &mut Context<Self>,
         f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
+        let id = id.into();
         row()
-            .id(SharedString::from(id.into()))
-            .focusable()
-            .tab_stop(true)
+            .debug_selector(|| id.clone())
+            .id(SharedString::from(id))
+            .when(!self.studio.modal_open(), |button| {
+                button.focusable().tab_stop(true)
+            })
             .cursor_pointer()
             .h(px(27.))
             .px_2()
@@ -152,6 +234,9 @@ impl Debugger {
             .focus(|s| s.border_color(color("key")))
             .child(label.into())
             .on_click(cx.listener(move |this, _, window, cx| {
+                if this.studio.modal_open() {
+                    return;
+                }
                 let previous_panel = this.maximized;
                 f(this, cx);
                 if this.maximized != previous_panel {
@@ -179,6 +264,7 @@ impl Debugger {
 }
 impl Render for Debugger {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.defer_studio_focus_check(window, cx);
         self.capture.reconcile_action(self.state_sources);
         let width = f32::from(window.viewport_size().width);
         let rail = width < 1280.;
@@ -240,7 +326,7 @@ impl Render for Debugger {
                 },
             ));
         let sidebar = col()
-            .w(px(if rail { 52. } else { 168. }))
+            .w(px(if rail { 88. } else { 168. }))
             .flex_none()
             .bg(rgb(0x202326))
             .border_r_1()
@@ -250,23 +336,30 @@ impl Render for Debugger {
             .child(self.button(
                 "console",
                 if rail { "›_" } else { "›_    Console" },
-                !self.state_view,
+                !self.state_view && !self.devices_view,
                 cx,
                 |s, _| s.navigate(false),
             ))
             .child(self.button(
                 "state",
                 if rail { "◇" } else { "◇    State" },
-                self.state_view,
+                self.state_view && !self.devices_view,
                 cx,
                 |s, _| s.navigate(true),
+            ))
+            .child(self.button(
+                "devices",
+                if rail { "Devices" } else { "▣    Devices" },
+                self.devices_view,
+                cx,
+                |s, cx| s.enter_studio(cx),
             ));
         let toolbar = row()
             .h(px(44.))
             .flex_none()
             .gap_2()
             .child(heading(title))
-            .when(self.state_view, |d| {
+            .when(self.state_view && !self.devices_view, |d| {
                 d.child(
                     row()
                         .gap_3()
@@ -285,14 +378,19 @@ impl Render for Debugger {
                         )),
                 )
             })
-            .when(!self.state_view, |d| d.child(muted("React Native")))
-            .child(div().flex_1())
-            .when(self.state_view && rail && self.maximized.is_none(), |d| {
-                d.child(self.button("details", "Details", self.drawer, cx, |s, _| {
-                    s.drawer = !s.drawer
-                }))
+            .when(!self.state_view && !self.devices_view, |d| {
+                d.child(muted("React Native"))
             })
-            .when(!self.capture.stopped, |d| {
+            .child(div().flex_1())
+            .when(
+                !self.devices_view && self.state_view && rail && self.maximized.is_none(),
+                |d| {
+                    d.child(self.button("details", "Details", self.drawer, cx, |s, _| {
+                        s.drawer = !s.drawer
+                    }))
+                },
+            )
+            .when(!self.devices_view && !self.capture.stopped, |d| {
                 d.child(self.button(
                     "pause",
                     if self.capture.pinned.is_some() {
@@ -311,26 +409,30 @@ impl Render for Debugger {
                     },
                 ))
             })
-            .child(self.button(
-                "stop",
-                if self.capture.stopped {
-                    "■ Stopped"
-                } else {
-                    "■ Stop"
-                },
-                false,
-                cx,
-                |s, _| s.capture.stopped = true,
-            ))
+            .when(!self.devices_view, |d| {
+                d.child(self.button(
+                    "stop",
+                    if self.capture.stopped {
+                        "■ Stopped"
+                    } else {
+                        "■ Stop"
+                    },
+                    false,
+                    cx,
+                    |s, _| s.capture.stopped = true,
+                ))
+            })
             .when(
-                !self.live && !self.capture.stopped && self.capture.connected,
+                !self.devices_view && !self.live && !self.capture.stopped && self.capture.connected,
                 |d| {
                     d.child(self.button("append", "+ Demo event", false, cx, |s, _| {
                         s.capture.append()
                     }))
                 },
             );
-        let content = if self.state_view {
+        let content = if self.devices_view {
+            self.studio_panel(width - if rail { 88. } else { 168. }, cx)
+        } else if self.state_view {
             self.investigation(width, window, cx)
         } else {
             self.console(width, window, cx)
@@ -338,34 +440,38 @@ impl Render for Debugger {
         col()
             .id("debugger")
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             .font_family("IBM Plex Sans")
             .text_size(px(13.))
             .text_color(color("text"))
             .bg(rgb(0x131617))
-            .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && s.maximized.take().is_some() {
-                    cx.notify();
+            .capture_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                if s.devices_view && s.studio_key(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                if s.studio.modal_open() {
                     return;
                 }
-                if event.keystroke.modifiers.platform {
-                    match event.keystroke.key.as_str() {
-                        "1" => s.navigate(false),
-                        "2" => s.navigate(true),
-                        "j" => s.native = false,
-                        "n" => s.native = true,
-                        "d" => s.drawer = !s.drawer,
-                        _ => return,
+                match key_action(
+                    s.state_view,
+                    s.devices_view,
+                    s.maximized.is_some(),
+                    event.keystroke.modifiers.platform,
+                    &event.keystroke.key,
+                ) {
+                    Some(KeyAction::RestorePanel) => s.maximized = None,
+                    Some(KeyAction::Navigate { state }) => {
+                        s.navigate(state);
+                        s.focus.focus(window);
                     }
-                } else if s.state_view {
-                    match event.keystroke.key.as_str() {
-                        "up" => s.move_selection(-1),
-                        "down" => s.move_selection(1),
-                        "escape" => s.drawer = false,
-                        _ => return,
-                    }
-                } else {
-                    return;
+                    Some(KeyAction::SetNative(native)) => s.native = native,
+                    Some(KeyAction::ToggleDrawer) => s.drawer = !s.drawer,
+                    Some(KeyAction::Move(delta)) => s.move_selection(delta),
+                    Some(KeyAction::CloseDrawer) => s.drawer = false,
+                    None => return,
                 }
                 cx.notify()
             }))
@@ -376,7 +482,92 @@ impl Render for Debugger {
                     .flex_1()
                     .min_h_0()
                     .child(sidebar)
-                    .child(col().flex_1().px_3().pb_3().child(toolbar).child(content)),
+                    .child(if self.devices_view {
+                        col().flex_1().child(content)
+                    } else {
+                        col().flex_1().px_3().pb_3().child(toolbar).child(content)
+                    }),
             )
+            .children(self.studio_dialog(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::{KeyAction, key_action};
+
+    fn assert_keys(
+        state_view: bool,
+        devices_view: bool,
+        cases: &[(bool, &str, Option<KeyAction>)],
+    ) {
+        for (platform, key, expected) in cases {
+            assert_eq!(
+                &key_action(state_view, devices_view, false, *platform, key),
+                expected,
+                "{key}: platform={platform}, state_view={state_view}, devices_view={devices_view}"
+            );
+        }
+    }
+
+    #[test]
+    fn state_routes_drawer_and_selection_shortcuts() {
+        assert_keys(
+            true,
+            false,
+            &[
+                (true, "d", Some(KeyAction::ToggleDrawer)),
+                (false, "d", None),
+                (false, "up", Some(KeyAction::Move(-1))),
+                (false, "down", Some(KeyAction::Move(1))),
+                (false, "escape", Some(KeyAction::CloseDrawer)),
+            ],
+        );
+    }
+
+    #[test]
+    fn console_does_not_route_shortcuts_to_hidden_state() {
+        assert_keys(
+            false,
+            false,
+            &[
+                (true, "d", None),
+                (false, "d", None),
+                (false, "up", None),
+                (false, "down", None),
+                (false, "escape", None),
+            ],
+        );
+    }
+
+    #[test]
+    fn devices_over_state_keep_navigation_but_not_hidden_state_shortcuts() {
+        assert_keys(
+            true,
+            true,
+            &[
+                (true, "d", None),
+                (false, "d", None),
+                (false, "up", None),
+                (false, "down", None),
+                (false, "escape", None),
+                (true, "1", Some(KeyAction::Navigate { state: false })),
+                (true, "2", Some(KeyAction::Navigate { state: true })),
+                (true, "j", Some(KeyAction::SetNative(false))),
+                (true, "n", Some(KeyAction::SetNative(true))),
+            ],
+        );
+    }
+
+    #[test]
+    fn maximized_escape_restores_before_any_view_specific_action() {
+        for (state_view, devices_view) in [(true, false), (false, false), (true, true)] {
+            for platform in [false, true] {
+                assert_eq!(
+                    key_action(state_view, devices_view, true, platform, "escape"),
+                    Some(KeyAction::RestorePanel)
+                );
+            }
+        }
     }
 }
