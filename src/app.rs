@@ -288,7 +288,8 @@ impl Capture {
     }
 }
 /// Sessions captured during this run. `current` is on screen; earlier or background sessions wait in
-/// the archive. Bridge updates always go to the newest live session, even while another one is shown.
+/// the archive. Bridge updates always go to the newest live session, even while another one is shown,
+/// and a new connection comes on screen when it arrives.
 pub struct History {
     pub current: Capture,
     current_order: usize,
@@ -328,8 +329,8 @@ impl History {
                 (order, capture)
             }
         };
-        let reconnect = matches!(update, Update::Message(Message::Hello { .. }));
-        if reconnect && !sink.stopped && !sink.session.events.is_empty() {
+        let connects = matches!(update, Update::Message(Message::Hello { .. })) && !sink.stopped;
+        if connects && !sink.session.events.is_empty() {
             let previous = std::mem::replace(sink, Capture::live());
             let previous_order = std::mem::replace(sink_order, order);
             self.next_order += 1;
@@ -339,6 +340,11 @@ impl History {
         match self.sink {
             None => self.current.ingest(update),
             Some(index) => self.archive[index].1.ingest(update),
+        }
+        // A new connection opens on screen even while an earlier session is
+        // being inspected; that session stays in the archive.
+        if connects && let Some(index) = self.sink {
+            self.show(index);
         }
     }
 
@@ -710,5 +716,71 @@ mod tests {
         assert!(history.current.session.device.starts_with("PhoneB"));
         assert!(history.stopped() && history.current.stopped);
         assert_eq!(history.current.session.events[0].id, "b");
+    }
+
+    #[test]
+    fn a_new_connection_opens_while_an_earlier_session_is_on_screen() {
+        let hello = |device: &str| {
+            Update::Message(Message::Hello {
+                version: 1,
+                app: "Demo".into(),
+                device: device.into(),
+                platform: "iOS".into(),
+            })
+        };
+        let start = |id: &str| {
+            Update::Message(Message::Start {
+                id: id.into(),
+                at_ms: 1,
+                method: "GET".into(),
+                path: format!("localhost/{id}"),
+                correlation_id: None,
+            })
+        };
+        let ids = |capture: &Capture| -> Vec<String> {
+            capture
+                .session
+                .events
+                .iter()
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        let mut history = History::new(Capture::live());
+        history.ingest(hello("PhoneA"));
+        history.ingest(start("a"));
+        history.ingest(hello("PhoneB"));
+        history.ingest(start("b"));
+        let phone_a = history.sessions()[0].slot.unwrap();
+        history.show(phone_a);
+        assert!(history.current.session.device.starts_with("PhoneA"));
+
+        history.ingest(hello("PhoneC"));
+        assert!(history.current.session.device.starts_with("PhoneC"));
+        assert!(
+            history
+                .sessions()
+                .iter()
+                .any(|e| e.slot.is_none() && e.receiving)
+        );
+        history.ingest(start("c"));
+        assert_eq!(ids(&history.current), ["c"]);
+
+        let devices: Vec<_> = history
+            .sessions()
+            .iter()
+            .map(|e| (e.session.device.clone(), e.session.events.len()))
+            .collect();
+        assert_eq!(
+            devices,
+            [
+                ("PhoneA · iOS".to_owned(), 1),
+                ("PhoneB · iOS".to_owned(), 1),
+                ("PhoneC · iOS".to_owned(), 1),
+            ]
+        );
+        let phone_a = history.sessions()[0].slot.unwrap();
+        history.show(phone_a);
+        assert!(history.current.session.device.starts_with("PhoneA"));
+        assert_eq!(ids(&history.current), ["a"]);
     }
 }
