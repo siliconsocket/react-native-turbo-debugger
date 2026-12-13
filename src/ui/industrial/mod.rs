@@ -426,24 +426,6 @@ impl Debugger {
             ))
             .children(self.studio_dialog(window, cx))
     }
-
-    /// The Devices workspace inside Tidepool. It keeps the Industrial palette and type.
-    pub(super) fn devices_surface(
-        &mut self,
-        width: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        col()
-            .flex_1()
-            .min_h_0()
-            .font_family("IBM Plex Sans")
-            .text_size(px(13.))
-            .text_color(color("text"))
-            .bg(rgb(0x131617))
-            .child(self.studio_panel(width, cx))
-            .children(self.studio_dialog(window, cx))
-    }
 }
 
 #[cfg(test)]

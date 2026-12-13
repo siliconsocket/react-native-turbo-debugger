@@ -1,4 +1,5 @@
 mod demo;
+mod tidepool;
 mod view;
 #[cfg(all(test, target_os = "macos"))]
 mod workflow_tests;
@@ -246,6 +247,9 @@ pub(in crate::ui) struct Studio {
     restored_opener: Option<FocusHandle>,
     search: Entity<InputState>,
     name: Entity<InputState>,
+    /// Row shown in the Tidepool detail pane; the first visible row when unset.
+    selected_device: Option<String>,
+    selected_image: Option<String>,
 }
 
 impl Studio {
@@ -274,6 +278,8 @@ impl Studio {
             restored_opener: None,
             search,
             name: Self::name_input(window, cx),
+            selected_device: None,
+            selected_image: None,
         }
     }
 

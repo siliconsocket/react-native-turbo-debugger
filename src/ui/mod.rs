@@ -1636,10 +1636,7 @@ impl Debugger {
             View::Logs => self.logs_view(window, cx),
             View::Store => self.store_view(window, cx),
             View::Settings => self.settings_view(cx),
-            View::Devices => {
-                let width = f32::from(window.viewport_size().width) - RAIL_WIDTH;
-                self.devices_surface(width, window, cx)
-            }
+            View::Devices => self.tidepool_devices(window, cx),
             view => self.placeholder(view),
         };
         col()
@@ -1699,6 +1696,9 @@ impl Debugger {
                     )
                     .with_priority(1),
                 )
+            })
+            .when(self.devices_view(), |d| {
+                d.children(self.tidepool_dialog(window, cx))
             })
             .when_some(self.palette, |d, selected| {
                 d.child(self.palette_overlay(selected, cx))
