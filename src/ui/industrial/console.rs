@@ -42,7 +42,7 @@ impl Debugger {
             .child(self.timeline(width, cx))
     }
     fn interval(&self) -> u64 {
-        self.capture.newest().max(1).div_ceil(250) * 250
+        self.history.current.newest().max(1).div_ceil(250) * 250
     }
     fn timeline(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let end = self.interval();
@@ -59,13 +59,13 @@ impl Debugger {
             }))
             .cursor_pointer()
             .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
-                s.capture.pin(
+                s.history.current.pin(
                     (((f32::from(e.position().x) - offset) / track_width).clamp(0., 1.)
                         * end as f32) as u64,
                 );
                 cx.notify()
             }));
-        for e in &self.capture.session.events {
+        for e in &self.history.current.session.events {
             track = track.child(
                 div()
                     .absolute()
@@ -78,7 +78,7 @@ impl Debugger {
         track = track.child(
             div()
                 .absolute()
-                .left(relative(self.capture.cursor() as f32 / end as f32))
+                .left(relative(self.history.current.cursor() as f32 / end as f32))
                 .w(px(3.))
                 .h_full()
                 .bg(color("accent")),
@@ -95,7 +95,7 @@ impl Debugger {
                     .child(heading("TIME"))
                     .child(muted(format!(
                         "{}  /  {} ms",
-                        time(self.capture.cursor()),
+                        time(self.history.current.cursor()),
                         end
                     )))
                     .child(div().flex_1())
@@ -110,11 +110,12 @@ impl Debugger {
     }
     fn network(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let events: Vec<_> = self
-            .capture
+            .history
+            .current
             .visible()
             .filter(|e| matches!(e.data, Data::Network { .. }))
             .collect();
-        let cursor = self.capture.cursor();
+        let cursor = self.history.current.cursor();
         let failures = events
             .iter()
             .filter(|e| {
@@ -164,7 +165,7 @@ impl Debugger {
             list = list.child(
                 row()
                     .id(SharedString::from(format!("req-{id}")))
-                    .when(self.capture.request.as_ref() == Some(&id), |d| {
+                    .when(self.history.current.request.as_ref() == Some(&id), |d| {
                         d.bg(rgb(0x392f23))
                     })
                     .focusable()
@@ -208,12 +209,12 @@ impl Debugger {
                         )
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.capture.request = Some(id.clone());
+                        s.history.current.request = Some(id.clone());
                         cx.notify()
                     })),
             );
         }
-        if let Some(e) = self.capture.selected(&self.capture.request)
+        if let Some(e) = self.history.current.selected(&self.history.current.request)
             && let Data::Network { response, path, .. } = &e.data
         {
             list = list.child(
@@ -222,7 +223,7 @@ impl Debugger {
                     .justify_between()
                     .child(heading("RESPONSE"))
                     .child(self.button("close-response", "Close", false, cx, |s, _| {
-                        s.capture.request = None
+                        s.history.current.request = None
                     })),
             );
             let id = &e.id;
@@ -232,7 +233,7 @@ impl Debugger {
             } else {
                 list = list.child(muted("No response captured").px_2());
             }
-            for other in self.capture.visible().filter(|o| e.related(o)) {
+            for other in self.history.current.visible().filter(|o| e.related(o)) {
                 if let Some(log) = other.log(false).or_else(|| other.log(true)) {
                     let log_id = &other.id;
                     list = list
@@ -252,7 +253,8 @@ impl Debugger {
             }
         }
         if self
-            .capture
+            .history
+            .current
             .visible()
             .all(|e| !matches!(e.data, Data::Network { .. }))
         {
@@ -297,9 +299,10 @@ impl Debugger {
         const LEVELS: [&str; 4] = ["All", "INFO", "WARN", "ERROR"];
         let channel = usize::from(native);
         let query = self.filters[channel].read(cx).value().to_lowercase();
-        let selected = self.capture.selected(&self.capture.action);
+        let selected = self.history.current.selected(&self.history.current.action);
         let entries: Vec<_> = self
-            .capture
+            .history
+            .current
             .visible()
             .filter(|e| !related || selected.is_some_and(|s| s.related(e)))
             .filter_map(|e| Some((e, e.log(native)?)))

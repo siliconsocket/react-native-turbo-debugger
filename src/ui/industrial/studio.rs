@@ -1,4 +1,5 @@
 mod demo;
+mod tidepool;
 mod view;
 #[cfg(all(test, target_os = "macos"))]
 mod workflow_tests;
@@ -8,7 +9,7 @@ use crate::{
     launcher::{DeviceId, Platform},
     studio::{
         CatalogItem, StudioAction, StudioDevice, StudioDeviceState, StudioInventory,
-        StudioProvider, valid_device_name,
+        StudioProvider, StudioProviders, valid_device_name,
     },
 };
 use gpui_component::input::InputEvent;
@@ -229,7 +230,7 @@ impl Operation {
     }
 }
 
-pub(super) struct Studio {
+pub(in crate::ui) struct Studio {
     providers: StudioProviders,
     page: Page,
     device_tab: Target,
@@ -246,10 +247,13 @@ pub(super) struct Studio {
     restored_opener: Option<FocusHandle>,
     search: Entity<InputState>,
     name: Entity<InputState>,
+    /// Row shown in the Tidepool detail pane; the first visible row when unset.
+    selected_device: Option<String>,
+    selected_image: Option<String>,
 }
 
 impl Studio {
-    pub(super) fn new(
+    pub(in crate::ui) fn new(
         providers: StudioProviders,
         window: &mut Window,
         cx: &mut Context<Debugger>,
@@ -274,6 +278,8 @@ impl Studio {
             restored_opener: None,
             search,
             name: Self::name_input(window, cx),
+            selected_device: None,
+            selected_image: None,
         }
     }
 
@@ -284,11 +290,11 @@ impl Studio {
         name
     }
 
-    pub(super) fn modal_open(&self) -> bool {
+    pub(in crate::ui) fn modal_open(&self) -> bool {
         self.dialog.is_some()
     }
 
-    pub(super) fn leave(&mut self) {
+    pub(in crate::ui) fn leave(&mut self) {
         self.dialog = None;
         self.dialog_error = None;
         self.origin = None;
@@ -401,13 +407,42 @@ impl Debugger {
         Self::with_studio(window, cx, demo::providers())
     }
 
-    pub(super) fn enter_studio(&mut self, cx: &mut Context<Self>) {
-        if !self.devices_view {
-            self.studio.page = Page::Virtual;
+    /// Whether the active layout shows the Devices workspace.
+    pub(in crate::ui) fn devices_view(&self) -> bool {
+        match self.layout {
+            Layout::Industrial => self.industrial_view == IView::Devices,
+            Layout::Tidepool => self.view == super::super::View::Devices,
         }
-        self.devices_view = true;
+    }
+
+    /// Opens Devices in the active layout and remembers the view to return to.
+    pub(in crate::ui) fn enter_studio(&mut self, cx: &mut Context<Self>) {
+        if !self.devices_view() {
+            self.studio.page = Page::Virtual;
+            match self.layout {
+                Layout::Industrial => {
+                    self.industrial_back = self.industrial_view;
+                    self.industrial_view = IView::Devices;
+                }
+                Layout::Tidepool => {
+                    self.view_back = self.view;
+                    self.view = super::super::View::Devices;
+                }
+            }
+        }
         self.maximized = None;
         self.ensure_studio_read(cx);
+    }
+
+    /// Leaves Devices for the view that was open before it.
+    fn leave_studio(&mut self) {
+        match self.layout {
+            Layout::Industrial => self.show_industrial(self.industrial_back),
+            Layout::Tidepool => {
+                self.studio.leave();
+                self.view = self.view_back;
+            }
+        }
     }
 
     fn ensure_studio_read(&mut self, cx: &mut Context<Self>) {
@@ -506,7 +541,7 @@ impl Debugger {
         match result {
             Ok(message) => {
                 self.studio.message = Some(Ok(message));
-                if creates && self.devices_view && attempted_in_dialog {
+                if creates && self.devices_view() && attempted_in_dialog {
                     self.close_studio_dialog(false, window);
                     self.studio.page = Page::Virtual;
                     self.studio.device_tab = op.target;
@@ -592,14 +627,18 @@ impl Debugger {
         }
     }
 
-    pub(super) fn defer_studio_focus_check(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn defer_studio_focus_check(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(opener) = self.studio.restored_opener.take() else {
             return;
         };
         // The modal frame disables background controls. Check the dispatch tree
         // only after the closing draw has had a chance to restore the opener.
         cx.defer_in(window, move |s, window, cx| {
-            if s.devices_view
+            if s.devices_view()
                 && !s.studio.modal_open()
                 && window.focused(cx).as_ref() == Some(&opener)
                 && !s.focus.contains(&opener, window)
@@ -621,7 +660,7 @@ impl Debugger {
         }
     }
 
-    pub(super) fn studio_key(
+    pub(in crate::ui) fn studio_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -667,7 +706,7 @@ impl Debugger {
                 self.change_studio_page(Page::Virtual, cx);
                 self.focus.focus(window);
             } else {
-                self.navigate(self.state_view);
+                self.leave_studio();
                 self.focus.focus(window);
             }
         } else if key == "f"

@@ -9,7 +9,7 @@ macro_rules! artwork {
     ($($name:literal),+ $(,)?) => {
         const ART: &[(&str, &[u8])] = &[$(
             (concat!("studio/", $name, ".svg"),
-             include_bytes!(concat!("../../assets/studio/", $name, ".svg"))),
+             include_bytes!(concat!("../../../assets/studio/", $name, ".svg"))),
         )+];
     };
 }

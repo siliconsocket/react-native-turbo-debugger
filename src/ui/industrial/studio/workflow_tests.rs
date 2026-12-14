@@ -1,6 +1,6 @@
 //! Exercise the embedded GPUI workspace through its controls, with the real
 //! provider adapters pointed exclusively at subprocess recorders.
-use super::{Draft, Resource, Target};
+use super::{super::IView, Draft, Resource, Target};
 use crate::{
     launcher::DeviceId,
     studio::{StudioAction, StudioDeviceState, StudioProviders},
@@ -53,7 +53,7 @@ fn inspect<R>(
 
 fn target(view: &Entity<Debugger>, cx: &mut VisualTestContext, expected: Resource) {
     inspect(view, cx, |s, _| {
-        assert!(s.devices_view);
+        assert!(s.devices_view());
         assert_eq!(s.studio.resource(), expected);
         assert!(s.studio.reads.is_empty());
         assert!(s.studio.pending.is_none());
@@ -381,13 +381,22 @@ fn check_catalog_refresh_shortcuts(
 ) {
     let catalog = Resource::Catalog(platform);
     let capture = inspect(view, cx, |s, _| {
-        assert!(s.capture.pinned.is_some());
-        (s.capture.pinned, s.capture.session.events.len())
+        assert!(s.history.current.pinned.is_some());
+        (
+            s.history.current.pinned,
+            s.history.current.session.events.len(),
+        )
     });
     let assert_background = move |s: &Debugger, app: &App| {
-        assert!(s.devices_view && s.state_view);
+        assert!(s.devices_view() && s.industrial_back == IView::State);
         assert_eq!(s.studio.resource(), Resource::Devices(platform));
-        assert_eq!((s.capture.pinned, s.capture.session.events.len()), capture);
+        assert_eq!(
+            (
+                s.history.current.pinned,
+                s.history.current.session.events.len()
+            ),
+            capture
+        );
         assert_eq!(s.studio.search.read(app).value().as_str(), SEARCH_QUERY);
     };
 
@@ -708,7 +717,10 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
 
     click(cx, "pause");
     let before = inspect(&view, cx, |s, _| {
-        (s.capture.pinned, s.capture.session.events.len())
+        (
+            s.history.current.pinned,
+            s.history.current.session.events.len(),
+        )
     });
     assert!(before.0.is_some());
     click(cx, "state");
@@ -936,17 +948,145 @@ fn embedded_devices_runs_all_four_views_and_exact_fixture_actions(cx: &mut TestA
     click(cx, "studio-refresh");
     cx.simulate_keystrokes("escape escape");
     inspect(&view, cx, |s, app| {
-        assert!(!s.devices_view && s.state_view);
+        assert_eq!(s.industrial_view, IView::State);
         assert_eq!(app.windows().len(), 1);
-        assert_eq!((s.capture.pinned, s.capture.session.events.len()), before);
+        assert_eq!(
+            (
+                s.history.current.pinned,
+                s.history.current.session.events.len()
+            ),
+            before
+        );
     });
     cx.simulate_keystrokes("cmd-1");
     click(cx, "append");
     click(cx, "pause");
     click(cx, "stop");
     inspect(&view, cx, |s, _| {
-        assert!(!s.state_view && s.capture.stopped);
-        assert!(s.capture.pinned.is_none());
-        assert_eq!(s.capture.session.events.len(), before.1 + 1);
+        assert!(s.industrial_view == IView::Console && s.history.stopped());
+        assert!(s.history.current.pinned.is_none());
+        assert_eq!(s.history.current.session.events.len(), before.1 + 1);
     });
+}
+
+#[gpui::test]
+fn tidepool_opens_devices_from_the_rail_and_escape_returns(cx: &mut TestAppContext) {
+    use crate::ui::{Layout, Startup, View};
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+    });
+    let mut debugger = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let startup = Startup {
+            live: false,
+            scenario: String::new(),
+            layout: Layout::Tidepool,
+            dark: Some(true),
+            view: View::Logs,
+            industrial_view: IView::Console,
+        };
+        let view =
+            cx.new(|cx| Debugger::with_startup(window, cx, super::demo::providers(), startup));
+        debugger = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = debugger.unwrap();
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("cmd-8");
+    cx.run_until_parked();
+    inspect(&view, cx, |s, _| {
+        assert!(s.devices_view() && s.view == View::Devices);
+        assert_eq!(
+            s.industrial_view,
+            IView::Console,
+            "Industrial keeps its own view"
+        );
+        assert!(s.studio.reads.is_empty());
+        let rows = s.studio.library(Target::Android).devices.as_ref();
+        assert!(
+            rows.is_some_and(Result::is_ok),
+            "the Android inventory was read"
+        );
+    });
+
+    click(cx, "studio-create");
+    inspect(&view, cx, |s, _| assert!(s.studio.modal_open()));
+    cx.simulate_keystrokes("cmd-k");
+    inspect(&view, cx, |s, _| {
+        assert!(s.palette.is_none(), "the dialog keeps the palette closed");
+    });
+    cx.simulate_keystrokes("escape");
+    inspect(&view, cx, |s, _| {
+        assert!(!s.studio.modal_open() && s.devices_view());
+    });
+
+    cx.simulate_keystrokes("escape");
+    inspect(&view, cx, |s, _| {
+        assert_eq!(s.view, View::Logs, "Escape returns to the previous plugin");
+        assert!(!s.devices_view());
+    });
+}
+
+#[gpui::test]
+fn tidepool_top_bar_keeps_its_actions_on_screen_with_long_names(cx: &mut TestAppContext) {
+    use crate::{
+        bridge::{Message, Update},
+        ui::{Layout, Startup, View},
+    };
+
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Light, None, cx);
+    });
+    let mut debugger = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let startup = Startup {
+            live: true,
+            scenario: String::new(),
+            layout: Layout::Tidepool,
+            dark: Some(false),
+            view: View::Network,
+            industrial_view: IView::Console,
+        };
+        let view =
+            cx.new(|cx| Debugger::with_startup(window, cx, super::demo::providers(), startup));
+        debugger = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = debugger.unwrap();
+    cx.simulate_resize(size(px(1024.), px(700.)));
+    view.update(cx, |s, cx| {
+        s.history.ingest(Update::Message(Message::Hello {
+            version: 1,
+            app: "Acme Commerce Internal QA".into(),
+            device: "iPhone 16 Pro Max Simulator".into(),
+            platform: "iOS".into(),
+        }));
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let bounds = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"))
+    };
+    let app = bounds(cx, "picker-App");
+    let palette = bounds(cx, "open-palette");
+    let theme = bounds(cx, "theme");
+    assert!(
+        app.right() <= palette.left(),
+        "pickers overlap the palette button"
+    );
+    assert!(
+        palette.size.width >= px(200.),
+        "the palette button keeps its width"
+    );
+    assert!(
+        theme.right() <= px(1024.),
+        "the theme button stays in the window"
+    );
 }

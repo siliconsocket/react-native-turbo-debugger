@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,5 +143,90 @@ impl Event {
                 .as_ref()
                 .is_some_and(|id| !id.trim().is_empty())
             && self.correlation_id == other.correlation_id
+    }
+}
+
+/// One changed leaf between two state snapshots. `None` means the path is absent on that side.
+#[derive(Debug, PartialEq)]
+pub struct Change {
+    pub path: String,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+}
+
+/// Lists changed paths such as `cart.items[1].qty`. Arrays of different length are reported whole.
+pub fn state_changes(before: &Value, after: &Value) -> Vec<Change> {
+    fn walk(path: String, before: Option<&Value>, after: Option<&Value>, out: &mut Vec<Change>) {
+        if before == after {
+            return;
+        }
+        match (before, after) {
+            (Some(Value::Object(left)), Some(Value::Object(right))) => {
+                for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
+                    let child = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    walk(child, left.get(key), right.get(key), out);
+                }
+            }
+            (Some(Value::Array(left)), Some(Value::Array(right))) if left.len() == right.len() => {
+                for (index, (old, new)) in left.iter().zip(right).enumerate() {
+                    walk(format!("{path}[{index}]"), Some(old), Some(new), out);
+                }
+            }
+            _ => out.push(Change {
+                path: if path.is_empty() {
+                    "state".into()
+                } else {
+                    path
+                },
+                before: before.cloned(),
+                after: after.cloned(),
+            }),
+        }
+    }
+    let mut out = Vec::new();
+    walk(String::new(), Some(before), Some(after), &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn state_changes_report_nested_paths() {
+        let before =
+            json!({"cart": {"items": [{"qty": 2}, {"qty": 1}], "subtotal": 140.4}, "user": null});
+        let after = json!({"cart": {"items": [{"qty": 1}, {"qty": 1}], "subtotal": 121.4}, "flag": true, "user": null});
+        let paths: Vec<_> = state_changes(&before, &after)
+            .into_iter()
+            .map(|change| (change.path, change.before, change.after))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("cart.items[0].qty".into(), Some(json!(2)), Some(json!(1))),
+                (
+                    "cart.subtotal".into(),
+                    Some(json!(140.4)),
+                    Some(json!(121.4))
+                ),
+                ("flag".into(), None, Some(json!(true))),
+            ]
+        );
+    }
+
+    #[test]
+    fn state_changes_handle_scalars_and_resized_arrays() {
+        assert!(state_changes(&json!(1), &json!(1)).is_empty());
+        let scalar = state_changes(&json!(0), &json!(1));
+        assert_eq!(scalar[0].path, "state");
+        let resized = state_changes(&json!({"items": [1]}), &json!({"items": [1, 2]}));
+        assert_eq!(resized.len(), 1);
+        assert_eq!(resized[0].after, Some(json!([1, 2])));
     }
 }

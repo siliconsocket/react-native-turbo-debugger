@@ -1,7 +1,7 @@
 use super::*;
 use gpui_component::input::Input;
 
-use crate::ui::studio_art::art;
+use super::super::studio_art::art;
 
 const LAYERS: &str = "studio/layers.svg";
 const DEVICES: &str = "studio/devices.svg";

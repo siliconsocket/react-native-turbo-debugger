@@ -4,7 +4,7 @@
 and **System images** each have independent Android and iOS tabs. Refresh reads
 the visible resource. Search matches names, metadata, and IDs. Command/Ctrl+F
 focuses search. Escape clears search, then returns from System images to Virtual
-devices, then returns to the capture view you came from.
+devices, then returns to the view you came from.
 
 **Create device** in Virtual devices defaults to the current tab. Switching the
 form's platform clears the image, profile, and name and reloads the chosen
